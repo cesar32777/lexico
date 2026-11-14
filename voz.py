@@ -1,0 +1,1048 @@
+"""Dictado local en español con Whisper.
+
+F9 (o el botón) empieza a grabar; F9 otra vez transcribe, guarda y pega donde
+esté el cursor. Mientras grabas se ve el texto en vivo. El vocabulario sale de
+~/.voz/vocabulario.md + <proyecto>/.claude/voz.md del proyecto abierto en VS Code.
+
+Uso:
+  ~/.voz/iniciar.cmd                                           # ventana de dictado
+  uv run --project ~/.voz ~/.voz/voz.py --archivo audio.wav --workspace <ruta>
+"""
+import argparse
+import base64
+import ctypes
+import importlib.util
+import io
+import json
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import winsound
+from collections import deque
+from ctypes import wintypes
+from datetime import datetime
+from pathlib import Path
+
+# ---------- Configuración ----------
+RAIZ = Path.home() / ".voz"
+VOCAB_GLOBAL = RAIZ / "vocabulario.md"
+HISTORIAL = RAIZ / "historial.jsonl"
+BASES_WORKSPACES = [
+    Path.home() / "Documents" / "cesar",
+    Path.home() / "Documents" / "Desarrollo Smartshops",
+]
+VOCAB_WORKSPACE = Path(".claude") / "voz.md"
+TECLA = "f9"
+MODELO = "large-v3-turbo"
+MAX_PROMPT_CHARS = 600  # Whisper solo usa ~224 tokens de contexto
+SR = 16000
+MAX_HISTORIAL_UI = 100
+CONFIG = RAIZ / "config.json"
+ICONO_ARCHIVO = RAIZ / "voz.ico"
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+
+# En estos editores solo se pega si el cursor está en un chat (webview o panel de chat);
+# en documentos, terminal o paneles laterales el texto se queda en el portapapeles.
+EDITORES = {"code.exe", "code - insiders.exe", "antigravity.exe", "cursor.exe", "windsurf.exe", "kiro.exe"}
+MARCAS_CHAT = ("webview", "interactive-session", "interactive-input", "chat-")
+
+# Temas: se elige en el pie de la ventana y se guarda en config.json
+TEMAS = {
+    "Oscuro": dict(FONDO="#16171b", PANEL="#1e2026", BORDE="#2b2e37", HOVER="#23262e", TEXTO="#ececf1",
+                   TENUE="#8a8f9c", ACENTO="#6c8cff", ROJO="#ff5c5c", AMBAR="#f0a63a", GRIS="#3a3d46",
+                   ICONO="#ffffff"),
+    # Colores de Monokai Pro (Filter Spectrum), sacados del tema instalado en VS Code
+    "Monokai Pro": dict(FONDO="#191919", PANEL="#222222", BORDE="#363537", HOVER="#262527", TEXTO="#f7f1ff",
+                        TENUE="#8b888f", ACENTO="#fce566", ROJO="#fc618d", AMBAR="#fd9353", GRIS="#525053",
+                        ICONO="#222222"),
+    "Claro": dict(FONDO="#f6f6f8", PANEL="#ffffff", BORDE="#dcdde3", HOVER="#ececf1", TEXTO="#1d1e22",
+                  TENUE="#6b6f7b", ACENTO="#3d63e6", ROJO="#e0444a", AMBAR="#d98a14", GRIS="#b9bcc6",
+                  ICONO="#ffffff"),
+}
+TEMA_INICIAL = "Oscuro"
+FONDO = PANEL = BORDE = HOVER = TEXTO = TENUE = ACENTO = ROJO = AMBAR = GRIS = ICONO = ""
+N_BARRAS = 40
+
+
+def leer_config():
+    try:
+        return json.loads(CONFIG.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def guardar_config(**cambios):
+    CONFIG.write_text(json.dumps({**leer_config(), **cambios}, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def aplicar_tema(nombre):
+    nombre = nombre if nombre in TEMAS else TEMA_INICIAL
+    globals().update(TEMAS[nombre])
+    return nombre
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                                ctypes.POINTER(wintypes.DWORD)]
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CreateMutexW.restype = wintypes.HANDLE
+
+
+def _cargar_dlls_cuda():
+    spec = importlib.util.find_spec("nvidia")
+    if not spec or not spec.submodule_search_locations:
+        return
+    for base in spec.submodule_search_locations:
+        for sub in ("cublas", "cudnn"):
+            d = Path(base) / sub / "bin"
+            if d.is_dir():
+                os.add_dll_directory(str(d))
+                os.environ["PATH"] = str(d) + os.pathsep + os.environ["PATH"]
+
+
+# ---------- Vocabulario ----------
+def leer_vocab(ruta: Path):
+    terminos, reemplazos = [], []
+    if not ruta.is_file():
+        return terminos, reemplazos
+    for linea in ruta.read_text(encoding="utf-8").splitlines():
+        linea = linea.strip()
+        if not linea or linea.startswith("#"):
+            continue
+        linea = re.sub(r"^[-*]\s+", "", linea)
+        if "->" in linea:
+            mal, bien = (p.strip() for p in linea.split("->", 1))
+            if mal and bien:
+                reemplazos.append((mal, bien))
+        else:
+            terminos += [t.strip() for t in linea.split(",") if t.strip()]
+    return terminos, reemplazos
+
+
+def vocab_workspace(ws: Path | None):
+    if not ws:
+        return [], []
+    # Solo el archivo propio de la app: CONTEXT.md, GLOSSARY.md, etc. son documentación, no vocabulario de voz
+    return leer_vocab(ws / VOCAB_WORKSPACE)
+
+
+def armar_prompt(terminos):
+    vistos, unicos = set(), []
+    for t in terminos:
+        if t.lower() not in vistos:
+            vistos.add(t.lower())
+            unicos.append(t)
+    prompt = "Vocabulario: "
+    for t in unicos:
+        if len(prompt) + len(t) + 2 > MAX_PROMPT_CHARS:
+            break
+        prompt += t + ", "
+    return prompt.rstrip(", ") + "."
+
+
+def aplicar_reemplazos(texto, reemplazos):
+    for mal, bien in reemplazos:
+        texto = re.sub(r"(?<!\w)" + re.escape(mal) + r"(?!\w)", bien, texto, flags=re.IGNORECASE)
+    return texto
+
+
+# ---------- Workspace activo ----------
+_cache_ws: dict[str, Path | None] = {}
+
+
+def titulo_de(hwnd):
+    n = user32.GetWindowTextLengthW(hwnd)
+    buf = ctypes.create_unicode_buffer(n + 1)
+    user32.GetWindowTextW(hwnd, buf, n + 1)
+    return buf.value
+
+
+def titulo_ventana_activa():
+    return titulo_de(user32.GetForegroundWindow())
+
+
+def buscar_carpeta(nombre: str):
+    if nombre in _cache_ws:
+        return _cache_ws[nombre]
+    encontrado = None
+    for base in BASES_WORKSPACES:
+        for candidato in [base / nombre, *base.glob(f"*/{nombre}")]:
+            if candidato.is_dir():
+                encontrado = candidato
+                break
+        if encontrado:
+            break
+    _cache_ws[nombre] = encontrado
+    return encontrado
+
+
+def workspace_desde_titulo(titulo: str):
+    """'archivo.py - test - Visual Studio Code' -> carpeta 'test'."""
+    if "Visual Studio Code" not in titulo:
+        return None
+    partes = [p.strip("● ").strip() for p in titulo.split(" - ")][:-1]
+    for parte in reversed(partes):
+        if not parte or any(c in parte for c in '<>:"/\\|?*'):
+            continue
+        ws = buscar_carpeta(parte)
+        if ws:
+            return ws
+    return None
+
+
+def listar_workspaces():
+    """Carpetas con pinta de proyecto (.git, AGENTS.md, .claude o package.json), hasta 2 niveles."""
+    marcas = (".git", "AGENTS.md", ".claude", "package.json")
+    es_proyecto = lambda d: any((d / m).exists() for m in marcas)
+    hijos = lambda d: sorted(p for p in d.iterdir() if p.is_dir() and not p.name.startswith(".")
+                             and p.name != "node_modules")
+    res = []
+    for base in BASES_WORKSPACES:
+        try:
+            for d in hijos(base):
+                if es_proyecto(d):
+                    res.append((d.name, d))
+                for s in hijos(d):
+                    if es_proyecto(s):
+                        res.append((f"{d.name} / {s.name}", s))
+        except OSError:
+            continue
+    return res
+
+
+# ---------- Historial ----------
+MESES = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"]
+
+
+def leer_historial():
+    """Transcripciones guardadas, la más reciente primero."""
+    if not HISTORIAL.is_file():
+        return []
+    entradas = []
+    for linea in HISTORIAL.read_text(encoding="utf-8").splitlines():
+        try:
+            e = json.loads(linea)
+        except ValueError:
+            continue
+        if e.get("final"):
+            entradas.append(e)
+    return entradas[::-1][:MAX_HISTORIAL_UI]
+
+
+def fecha_corta(iso):
+    try:
+        dt = datetime.fromisoformat(iso)
+    except (TypeError, ValueError):
+        return ""
+    if dt.date() == datetime.now().date():
+        return f"{dt:%H:%M}"
+    return f"{dt.day} {MESES[dt.month - 1]} {dt:%H:%M}"
+
+
+# ---------- Transcripción ----------
+class Dictado:
+    def __init__(self):
+        _cargar_dlls_cuda()
+        from faster_whisper import WhisperModel
+
+        try:
+            self.modelo = WhisperModel(MODELO, device="cuda", compute_type="float16")
+            self.dispositivo = "GPU"
+        except Exception as e:  # sin CUDA: CPU es más lento pero funciona
+            print(f"[voz] CUDA no disponible ({e}); usando CPU")
+            self.modelo = WhisperModel(MODELO, device="cpu", compute_type="int8")
+            self.dispositivo = "CPU"
+        self.candado = threading.Lock()  # el parcial y el final no corren a la vez
+
+    def _vocab(self, ws):
+        t_glob, r_glob = leer_vocab(VOCAB_GLOBAL)
+        t_ws, r_ws = vocab_workspace(ws)
+        # lo del workspace primero: es lo más específico
+        return armar_prompt(t_ws + t_glob), r_ws + r_glob
+
+    def _correr(self, audio, prompt, beam):
+        with self.candado:
+            segmentos, _ = self.modelo.transcribe(
+                audio,
+                language="es",
+                initial_prompt=prompt,
+                beam_size=beam,
+                vad_filter=True,
+                condition_on_previous_text=False,
+            )
+            return " ".join(s.text.strip() for s in segmentos).strip()
+
+    def parcial(self, audio, ws: Path | None):
+        """Vista previa rápida mientras se graba; no se guarda."""
+        prompt, reemplazos = self._vocab(ws)
+        return aplicar_reemplazos(self._correr(audio, prompt, 1), reemplazos)
+
+    def transcribir(self, audio, ws: Path | None):
+        prompt, reemplazos = self._vocab(ws)
+        t0 = time.perf_counter()
+        crudo = self._correr(audio, prompt, 5)
+        final = aplicar_reemplazos(crudo, reemplazos)
+        segundos = time.perf_counter() - t0
+        if final:
+            with HISTORIAL.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "fecha": datetime.now().isoformat(timespec="seconds"),
+                    "workspace": ws.name if ws else None,
+                    "crudo": crudo,
+                    "final": final,
+                }, ensure_ascii=False) + "\n")
+        return final, crudo, prompt, segundos
+
+
+def leer_audio(ruta):
+    """Decodifica a mono 16 kHz. No usa faster_whisper.decode_audio: falla con av 15+."""
+    import av
+    import numpy as np
+
+    partes = []
+    with av.open(ruta) as contenedor:
+        rs = av.AudioResampler(format="s16", layout="mono", rate=SR)
+        for frame in contenedor.decode(audio=0):
+            partes += [f.to_ndarray().reshape(-1) for f in rs.resample(frame)]
+        partes += [f.to_ndarray().reshape(-1) for f in rs.resample(None)]
+    return np.concatenate(partes).astype(np.float32) / 32768.0
+
+
+def dibujar_microfono(im, fondo, trazo):
+    """Pinta un círculo de color `fondo` con un micrófono de color `trazo` sobre toda la imagen."""
+    from PIL import ImageDraw
+
+    n = im.width
+    d = ImageDraw.Draw(im)
+    d.ellipse((0, 0, n - 1, n - 1), fill=fondo)
+    c, u = n / 2, n / 100
+    linea = int(4 * u)
+    d.rounded_rectangle((c - 9 * u, c - 27 * u, c + 9 * u, c + 5 * u), radius=9 * u, fill=trazo)
+    d.arc((c - 17 * u, c - 15 * u, c + 17 * u, c + 17 * u), start=0, end=180, fill=trazo, width=linea)
+    d.line((c, c + 17 * u, c, c + 26 * u), fill=trazo, width=linea)
+    d.line((c - 9 * u, c + 26 * u, c + 9 * u, c + 26 * u), fill=trazo, width=linea)
+    return im
+
+
+def crear_accesos():
+    """Genera voz.ico y accesos directos 'Voz' en el escritorio y el menú Inicio."""
+    from PIL import Image
+
+    im = Image.new("RGBA", (1024, 1024), (0, 0, 0, 0))
+    dibujar_microfono(im, TEMAS["Oscuro"]["ACENTO"], "#ffffff")
+    im.resize((256, 256), Image.LANCZOS).save(
+        ICONO_ARCHIVO, sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    escritorio = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", "[Environment]::GetFolderPath('Desktop')"],
+        capture_output=True, text=True).stdout.strip() or str(Path.home() / "Desktop")
+    inicio = Path(os.environ["APPDATA"]) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+    for carpeta in (Path(escritorio), inicio):
+        lnk = carpeta / "Voz.lnk"
+        ps = (f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{lnk}');"
+              f"$s.TargetPath='{pythonw}';$s.Arguments='\"{Path(__file__).resolve()}\"';"
+              f"$s.WorkingDirectory='{RAIZ}';$s.IconLocation='{ICONO_ARCHIVO},0';"
+              f"$s.Description='Dictado por voz';$s.Save()")
+        subprocess.run(["powershell", "-NoProfile", "-Command", ps], check=True)
+        print(f"creado: {lnk}")
+
+
+def beep(freq):
+    threading.Thread(target=winsound.Beep, args=(freq, 70), daemon=True).start()
+
+
+def exe_de(hwnd):
+    """Nombre del ejecutable dueño de una ventana, en minúsculas ('code.exe')."""
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    h = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ""
+    try:
+        buf, n = ctypes.create_unicode_buffer(1024), wintypes.DWORD(1024)
+        if not kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)):
+            return ""
+        return Path(buf.value).name.lower()
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def hilo_uia():
+    """Contexto para usar UI Automation (COM) desde un hilo que no es el principal."""
+    import uiautomation as auto
+
+    return auto.UIAutomationInitializerInThread()
+
+
+def foco_en_chat():
+    """(en_chat, nombre): si el elemento con el foco está dentro de un chat (webview o panel de
+    chat del editor) y el nombre del chat si lo expone ('Claude Code').
+
+    Chromium expone su árbol de accesibilidad solo cuando alguien lo pide: la primera consulta
+    puede devolver un panel genérico, por eso se reintenta hasta ver el documento web.
+    Si no se logra saber, devuelve (False, '') (no pegar es lo seguro).
+    """
+    import uiautomation as auto
+
+    for _ in range(5):
+        clases, web, nombre = [], False, ""
+        c = auto.GetFocusedControl()
+        while c:
+            clases.append(c.ClassName or "")
+            web = web or c.AutomationId == "RootWebArea"
+            if c.AutomationId == "active-frame" and not nombre:
+                nombre = c.Name
+            c = c.GetParentControl()
+        if web:
+            return any(tok.startswith(MARCAS_CHAT) for cl in clases for tok in cl.split()), nombre
+        time.sleep(0.25)
+    return False, ""
+
+
+def pegar(texto, hwnd_destino=None, hwnd_propia=None):
+    """Copia al portapapeles y pega donde está el cursor. En editores de código solo pega en el chat.
+
+    Devuelve True si pegó, False si lo dejó solo en el portapapeles.
+    """
+    import keyboard
+    import pyperclip
+
+    pyperclip.copy(texto)
+    if hwnd_destino and user32.GetForegroundWindow() == hwnd_propia:
+        user32.SetForegroundWindow(hwnd_destino)
+        time.sleep(0.08)
+    if exe_de(user32.GetForegroundWindow()) in EDITORES and not foco_en_chat()[0]:
+        return False
+    keyboard.send("ctrl+v")
+    return True
+
+
+# ---------- Ventana ----------
+class App:
+    def __init__(self, tema):
+        import tkinter as tk
+
+        self.tk = tk
+        self.tema, self.reiniciar = tema, False
+        self.menu_ancla = None
+        self.q = queue.Queue()  # los hilos mandan aquí; solo el hilo de Tk toca la UI
+        self.estado = "cargando"  # cargando | listo | grabando | transcribiendo
+        self.d = None
+        self.bloques, self.stream, self.gen = [], None, 0
+        self.tecla_abajo = False
+        self.ws = self.ws_grabacion = self.ws_fijo = None
+        self.menu = None
+        self.abiertos: set[str] = set()
+        self.lista_visible = True
+        self.hwnd = self.hwnd_destino = None
+        self.titulo_visto = ""
+        self.nivel = 0.0
+        self.niveles = deque([0.0] * N_BARRAS, maxlen=N_BARRAS)
+        self.t_inicio = 0.0
+        self.aviso, self.aviso_hasta = "", 0.0
+        self.entradas = []
+        self._construir()
+        threading.Thread(target=self._cargar_modelo, daemon=True).start()
+        threading.Thread(target=self._vigilar_destino, daemon=True).start()
+        self.root.after(40, self._tick)
+
+    # ----- construcción -----
+    def _construir(self):
+        tk = self.tk
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+        self.root = root = tk.Tk()
+        root.title("Voz")
+        root.overrideredirect(True)
+        root.attributes("-topmost", True)
+        s = root.winfo_fpixels("1i") / 96
+        self.px = px = lambda n: int(round(n * s))
+        ancho, alto = px(380), px(640)
+        self.alto_completo = alto
+        root.geometry(f"{ancho}x{alto}+{root.winfo_screenwidth() - ancho - px(24)}"
+                      f"+{root.winfo_screenheight() - alto - px(72)}")
+        root.configure(bg=BORDE)
+        self.cuerpo = cuerpo = tk.Frame(root, bg=FONDO)
+        cuerpo.pack(fill="both", expand=True, padx=1, pady=1)
+
+        # Cabecera (también sirve para arrastrar)
+        cab = tk.Frame(cuerpo, bg=FONDO)
+        cab.pack(fill="x", padx=px(16), pady=(px(12), 0))
+        titulo = tk.Label(cab, text="Voz", font=("Segoe UI Semibold", 12), fg=TEXTO, bg=FONDO)
+        titulo.pack(side="left")
+        self.chip = tk.Label(cab, text="", font=("Segoe UI", 9), fg=TENUE, bg=PANEL,
+                             padx=px(8), pady=px(2), cursor="hand2")
+        self.chip.pack(side="left", padx=px(10))
+        self.chip.bind("<Button-1>", lambda e: self._menu_ws())
+        self.chip.bind("<Enter>", lambda e: self.chip.config(bg=BORDE))
+        self.chip.bind("<Leave>", lambda e: self.chip.config(bg=PANEL))
+        root.bind_all("<Button-1>", self._clic_fuera, add="+")
+        self._pintar_chip()
+        cerrar = tk.Label(cab, text="✕", font=("Segoe UI", 11), fg=TENUE, bg=FONDO, cursor="hand2", padx=px(4))
+        cerrar.pack(side="right")
+        cerrar.bind("<Button-1>", lambda e: self.cerrar())
+        cerrar.bind("<Enter>", lambda e: cerrar.config(fg=ROJO))
+        cerrar.bind("<Leave>", lambda e: cerrar.config(fg=TENUE))
+        for w in (cab, titulo):
+            w.bind("<Button-1>", self._ini_arrastre)
+            w.bind("<B1-Motion>", self._arrastrar)
+
+        # Botón de micrófono
+        tam = px(84)
+        self.imgs = {e: self._imagen_boton(c, tam) for e, c in
+                     (("cargando", GRIS), ("listo", ACENTO), ("grabando", ROJO), ("transcribiendo", AMBAR))}
+        self.boton = tk.Label(cuerpo, image=self.imgs["cargando"], bg=FONDO, cursor="hand2", bd=0)
+        self.boton.pack(pady=(px(14), px(8)))
+        self.boton.bind("<Button-1>", lambda e: self.alternar())
+
+        # Barras de nivel
+        self.ancho_barras, self.alto_barras = px(6) * N_BARRAS, px(34)
+        self.cv = tk.Canvas(cuerpo, width=self.ancho_barras, height=self.alto_barras, bg=FONDO,
+                            highlightthickness=0)
+        self.cv.pack()
+        self.barras = [self.cv.create_rectangle(0, 0, 0, 0, fill=BORDE, outline="") for _ in range(N_BARRAS)]
+
+        self.lbl_estado = tk.Label(cuerpo, text="Cargando modelo…", font=("Segoe UI", 10), fg=TENUE, bg=FONDO)
+        self.lbl_estado.pack(pady=(px(6), 0))
+        self.lbl_destino = tk.Label(cuerpo, text="Pega en: haz clic en la ventana donde quieres el texto",
+                                    font=("Segoe UI", 8), fg=TENUE, bg=FONDO)
+        self.lbl_destino.pack(pady=(px(2), px(10)))
+
+        # Texto en vivo
+        caja = tk.Frame(cuerpo, bg=PANEL)
+        caja.pack(fill="x", padx=px(16))
+        self.vivo = tk.Text(caja, height=5, wrap="word", bg=PANEL, fg=TEXTO, bd=0, highlightthickness=0,
+                            padx=px(12), pady=px(10), font=("Segoe UI", 11), cursor="arrow", takefocus=0)
+        self.vivo.pack(fill="x")
+        self.vivo.tag_configure("tenue", foreground=TENUE)
+        self._poner_vivo("Aquí aparece lo que vas diciendo.", tenue=True)
+
+        # Historial
+        fila = tk.Frame(cuerpo, bg=FONDO)
+        fila.pack(fill="x", padx=px(16), pady=(px(14), px(2)))
+        self.lbl_hist = tk.Label(fila, text="Transcripciones", font=("Segoe UI Semibold", 10), fg=TEXTO, bg=FONDO,
+                                 cursor="hand2")
+        self.lbl_hist.pack(side="left")
+        self.lbl_hist.bind("<Button-1>", lambda e: self._alternar_lista())
+        self.lnk_todo = self._enlace(fila, "Ocultar", self._alternar_lista)
+        self.lnk_todo.pack(side="right")
+
+        # Pie (se empaca antes que la lista para que la lista ocupe el resto)
+        pie = tk.Frame(cuerpo, bg=FONDO)
+        pie.pack(side="bottom", fill="x", padx=px(16), pady=(px(6), px(12)))
+        self._enlace(pie, "Vocabulario", lambda: self._abrir_en_editor(VOCAB_GLOBAL)).pack(side="left")
+        self._enlace(pie, "Vocabulario del proyecto", self._abrir_vocab_ws).pack(side="left", padx=px(14))
+        self._enlace(pie, "Carpeta", lambda: self._abrir(RAIZ)).pack(side="right")
+        self.lnk_tema = self._enlace(pie, "Tema", self._menu_tema)
+        self.lnk_tema.pack(side="right", padx=px(14))
+
+        self.hist = tk.Text(cuerpo, wrap="word", bg=FONDO, fg=TEXTO, bd=0, highlightthickness=0,
+                            padx=px(16), pady=px(2), font=("Segoe UI", 10), cursor="arrow", takefocus=0)
+        self.hist.pack(fill="both", expand=True)
+        self.hist.tag_configure("meta", font=("Segoe UI", 8), foreground=TENUE, spacing1=px(9))
+        self.hist.tag_configure("txt", spacing3=px(3), lmargin1=px(16), lmargin2=px(16))
+        self.hist.tag_configure("flecha", font=("Segoe UI", 10))
+        self.hist.tag_configure("copiar", font=("Segoe UI Semibold", 9), foreground=ACENTO,
+                                lmargin1=px(16), spacing3=px(4))
+        self.hist.tag_configure("vacio", foreground=TENUE, spacing1=px(9))
+        self.hist.tag_bind("copiar", "<Enter>", lambda e: self.hist.config(cursor="hand2"))
+        self.hist.tag_bind("copiar", "<Leave>", lambda e: self.hist.config(cursor="arrow"))
+        self._cargar_historial()
+
+        # No robar el foco: el texto debe pegarse en la ventana donde estabas
+        root.update_idletasks()
+        try:
+            self.hwnd = int(root.wm_frame(), 16)
+        except ValueError:
+            self.hwnd = root.winfo_id()
+        estilo = user32.GetWindowLongPtrW(self.hwnd, -20)
+        user32.SetWindowLongPtrW(self.hwnd, -20, estilo | 0x08000000)  # WS_EX_NOACTIVATE
+        try:  # esquinas redondeadas en Windows 11
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                wintypes.HWND(self.hwnd), 33, ctypes.byref(ctypes.c_int(2)), 4)
+        except Exception:
+            pass
+
+        import keyboard
+
+        keyboard.on_press_key(TECLA, self._tecla_abajo, suppress=True)
+        keyboard.on_release_key(TECLA, self._tecla_arriba, suppress=True)
+
+    def _imagen_boton(self, color, tam):
+        """Círculo con micrófono, dibujado a 4x y reducido para que salga suave."""
+        from PIL import Image
+
+        buf = io.BytesIO()
+        im = Image.new("RGB", (tam * 4, tam * 4), FONDO)
+        dibujar_microfono(im, color, ICONO).resize((tam, tam), Image.LANCZOS).save(buf, "PNG")
+        return self.tk.PhotoImage(data=base64.b64encode(buf.getvalue()))
+
+    def _enlace(self, padre, texto, accion):
+        lbl = self.tk.Label(padre, text=texto, font=("Segoe UI", 9), fg=TENUE, bg=FONDO, cursor="hand2")
+        lbl.bind("<Button-1>", lambda e: accion())
+        lbl.bind("<Enter>", lambda e: lbl.config(fg=ACENTO))
+        lbl.bind("<Leave>", lambda e: lbl.config(fg=TENUE))
+        return lbl
+
+    def _ini_arrastre(self, e):
+        self._dx, self._dy = e.x_root - self.root.winfo_x(), e.y_root - self.root.winfo_y()
+
+    def _arrastrar(self, e):
+        self.root.geometry(f"+{e.x_root - self._dx}+{e.y_root - self._dy}")
+
+    # ----- contenido -----
+    def _poner_vivo(self, texto, tenue=False):
+        self.vivo.config(state="normal")
+        self.vivo.delete("1.0", "end")
+        self.vivo.insert("1.0", texto, ("tenue",) if tenue else ())
+        self.vivo.see("end")
+        self.vivo.config(state="disabled")
+
+    @staticmethod
+    def _clave(e):
+        return f"{e.get('fecha')}|{e['final'][:30]}"
+
+    def _cargar_historial(self, releer=True):
+        """Acordeón: cada transcripción es una línea; clic la expande con su botón Copiar."""
+        if releer:
+            self.entradas = leer_historial()
+        h = self.hist
+        scroll = h.yview()[0]
+        h.config(state="normal")
+        h.delete("1.0", "end")
+        for tag in h.tag_names():
+            if re.fullmatch(r"[ec]\d+", tag):
+                h.tag_delete(tag)
+        if not self.entradas:
+            h.insert("end", "Aún no hay transcripciones guardadas.", ("vacio",))
+        for i, e in enumerate(self.entradas):
+            tag, abierto = f"e{i}", self._clave(e) in self.abiertos
+            h.insert("end", "▾  " if abierto else "▸  ", ("meta", "flecha", tag))
+            h.insert("end", f"{fecha_corta(e.get('fecha'))} · {e.get('workspace') or 'sin workspace'}\n",
+                     ("meta", tag))
+            texto = e["final"]
+            if abierto:
+                h.insert("end", texto + "\n", ("txt", tag))
+                h.insert("end", "Copiar\n", ("copiar", f"c{i}"))
+                h.tag_bind(f"c{i}", "<Button-1>", lambda ev, i=i: self._copiar(i))
+            else:
+                corto = texto if len(texto) <= 48 else texto[:48].rstrip() + "…"
+                h.insert("end", corto + "\n", ("txt", tag))
+            h.tag_bind(tag, "<Button-1>", lambda ev, i=i: self._alternar_entrada(i))
+            h.tag_bind(tag, "<Enter>", lambda ev, t=tag: (h.tag_configure(t, background=HOVER),
+                                                          h.config(cursor="hand2")))
+            h.tag_bind(tag, "<Leave>", lambda ev, t=tag: (h.tag_configure(t, background=""),
+                                                          h.config(cursor="arrow")))
+        h.config(state="disabled")
+        h.yview_moveto(scroll)
+        self._pintar_cabecera_lista()
+
+    def _pintar_cabecera_lista(self):
+        flecha = "▾" if self.lista_visible else "▸"
+        self.lbl_hist.config(text=f"{flecha}  Transcripciones ({len(self.entradas)})")
+        self.lnk_todo.config(text="Ocultar" if self.lista_visible else "Mostrar")
+
+    def _alternar_entrada(self, i):
+        clave = self._clave(self.entradas[i])
+        self.abiertos ^= {clave}
+        self._cargar_historial(releer=False)
+
+    def _alternar_lista(self):
+        """Oculta o muestra toda la lista; la ventana se encoge manteniendo fijo su borde inferior."""
+        r = self.root
+        abajo = r.winfo_y() + r.winfo_height()
+        self.lista_visible = not self.lista_visible
+        if self.lista_visible:
+            self.hist.pack(fill="both", expand=True)
+            alto = self.alto_completo
+        else:
+            self.hist.pack_forget()
+            r.update_idletasks()
+            alto = self.cuerpo.winfo_reqheight() + 2
+        r.geometry(f"{r.winfo_width()}x{alto}+{r.winfo_x()}+{abajo - alto}")
+        self._pintar_cabecera_lista()
+
+    def _copiar(self, i):
+        import pyperclip
+
+        pyperclip.copy(self.entradas[i]["final"])
+        self._avisar("Copiado al portapapeles")
+
+    # ----- selector de workspace -----
+    def _pintar_chip(self):
+        if self.ws_fijo:
+            texto, color = f"Proyecto: {self.ws_fijo.name}  ▾", ACENTO
+        elif self.ws:
+            texto, color = f"Proyecto: {self.ws.name} · auto  ▾", ACENTO
+        else:
+            texto, color = "Proyecto: ninguno  ▾", TENUE
+        self.chip.config(text=texto, fg=color)
+
+    def _menu_ws(self):
+        opciones = [("Automático (el último de VS Code)", None)] + listar_workspaces()
+        self._menu(self.chip, opciones, self.ws_fijo, self._elegir_ws)
+
+    def _menu_tema(self):
+        self._menu(self.lnk_tema, [(n, n) for n in TEMAS], self.tema, self._elegir_tema, arriba=True)
+
+    def _menu(self, ancla, opciones, actual, al_elegir, arriba=False):
+        if self.menu:
+            self._cerrar_menu()
+            return
+        tk, px = self.tk, self.px
+        self.menu = marco = tk.Frame(self.cuerpo, bg=BORDE)
+        self.menu_ancla = ancla
+        dentro = tk.Frame(marco, bg=PANEL)
+        dentro.pack(padx=1, pady=1)
+        for nombre, valor in opciones:
+            activo = valor == actual
+            fila = tk.Label(dentro, text=("✓  " if activo else "     ") + nombre, anchor="w",
+                            font=("Segoe UI", 9), fg=ACENTO if activo else TEXTO, bg=PANEL,
+                            padx=px(10), pady=px(5), cursor="hand2")
+            fila.pack(fill="x")
+            fila.bind("<Button-1>", lambda e, v=valor: al_elegir(v))
+            fila.bind("<Enter>", lambda e, f=fila: f.config(bg=HOVER))
+            fila.bind("<Leave>", lambda e, f=fila: f.config(bg=PANEL))
+        x = ancla.winfo_rootx() - self.cuerpo.winfo_rootx()
+        y = ancla.winfo_rooty() - self.cuerpo.winfo_rooty()
+        if arriba:
+            marco.update_idletasks()
+            y -= marco.winfo_reqheight() + px(4)
+        else:
+            y += ancla.winfo_height() + px(4)
+        marco.place(x=x, y=y)
+        marco.lift()
+
+    def _elegir_tema(self, nombre):
+        self._cerrar_menu()
+        if nombre == self.tema:
+            return
+        if self.estado in ("grabando", "transcribiendo"):
+            self._avisar("Termina el dictado antes de cambiar el tema")
+            return
+        guardar_config(tema=nombre)
+        self.reiniciar = True  # los colores se aplican al construir la ventana: se reabre
+        self.cerrar()
+
+    def _cerrar_menu(self):
+        if self.menu:
+            self.menu.destroy()
+            self.menu = None
+
+    def _clic_fuera(self, e):
+        if not self.menu:
+            return
+        w = str(e.widget)
+        if not (w.startswith(str(self.menu)) or w == str(self.menu_ancla)):
+            self._cerrar_menu()
+
+    def _elegir_ws(self, ruta):
+        self.ws_fijo = ruta
+        if ruta:
+            self.ws = ruta
+        else:  # automático: vuelve a leer el título de la última ventana
+            self.titulo_visto = ""
+            self.ws = workspace_desde_titulo(titulo_de(self.hwnd_destino)) if self.hwnd_destino else None
+        self._cerrar_menu()
+        self._pintar_chip()
+
+    # ----- abrir archivos -----
+    def _abrir(self, ruta):
+        try:
+            os.startfile(ruta)
+        except OSError as e:
+            self._avisar(f"No se pudo abrir: {e}")
+
+    def _abrir_en_editor(self, ruta):
+        """Los .md no tienen programa asociado en este Windows: se abren en VS Code."""
+        code = shutil.which("code")
+        if not code:
+            self._abrir(ruta)
+            return
+        subprocess.Popen([code, "-r", str(ruta)], creationflags=subprocess.CREATE_NO_WINDOW)
+        self._avisar(f"Abriendo {ruta.name} en VS Code")
+
+    def _abrir_vocab_ws(self):
+        if not self.ws:
+            self._avisar("Elige un proyecto arriba primero")
+            return
+        ruta = self.ws / VOCAB_WORKSPACE
+        if not ruta.is_file():
+            ruta.parent.mkdir(parents=True, exist_ok=True)
+            ruta.write_text("# Vocabulario de voz de este workspace (lo lee ~/.voz/voz.py)\n\n"
+                            "## Palabras\n\n\n## Reemplazos\n", encoding="utf-8")
+        self._abrir_en_editor(ruta)
+
+    def _avisar(self, texto, segundos=2.5):
+        self.aviso, self.aviso_hasta = texto, time.monotonic() + segundos
+
+    def _poner_estado(self, estado):
+        self.estado = estado
+        self.boton.config(image=self.imgs[estado])
+
+    # ----- teclado (hilo de keyboard: solo encola) -----
+    def _tecla_abajo(self, _):
+        if self.tecla_abajo:
+            return  # autorepetición mientras la tecla sigue abajo
+        self.tecla_abajo = True
+        self.q.put(("alternar",))
+
+    def _tecla_arriba(self, _):
+        self.tecla_abajo = False
+
+    # ----- grabación -----
+    def alternar(self):
+        if self.estado == "listo":
+            self._iniciar()
+        elif self.estado == "grabando":
+            self._detener()
+
+    def _callback_audio(self, indata, frames, t, status):
+        self.bloques.append(indata.copy())
+        self.nivel = float((indata ** 2).mean() ** 0.5)
+
+    def _audio(self):
+        import numpy as np
+
+        bloques = list(self.bloques)
+        return np.concatenate(bloques)[:, 0] if bloques else None
+
+    def _iniciar(self):
+        import sounddevice as sd
+
+        self.ws_grabacion = self.ws
+        self.bloques = []
+        try:
+            self.stream = sd.InputStream(samplerate=SR, channels=1, dtype="float32",
+                                         callback=self._callback_audio)
+            self.stream.start()
+        except Exception as e:
+            self._avisar(f"Micrófono: {e}", 5)
+            return
+        self.gen += 1
+        self.t_inicio = time.monotonic()
+        self._poner_estado("grabando")
+        self._poner_vivo("Escuchando…", tenue=True)
+        beep(880)
+        threading.Thread(target=self._bucle_parcial, args=(self.gen,), daemon=True).start()
+
+    def _bucle_parcial(self, gen):
+        """Vuelve a transcribir lo grabado hasta ahora para mostrarlo en vivo."""
+        vigente = lambda: self.estado == "grabando" and self.gen == gen
+        while vigente():
+            time.sleep(0.7)
+            audio = self._audio()
+            if not vigente() or audio is None or len(audio) < SR:
+                continue
+            prefijo = ""
+            if len(audio) > SR * 45:  # dictados largos: la vista previa solo sigue lo último
+                audio, prefijo = audio[-SR * 30:], "… "
+            try:
+                texto = self.d.parcial(audio, self.ws_grabacion)
+            except Exception as e:
+                print(f"[voz] parcial: {e}")
+                continue
+            if vigente() and texto:
+                self.q.put(("parcial", prefijo + texto))
+
+    def _detener(self):
+        self.stream.stop()
+        self.stream.close()
+        self.nivel = 0.0
+        beep(440)
+        audio = self._audio()
+        if audio is None or len(audio) < SR * 0.3:
+            self._poner_estado("listo")
+            self._avisar("Muy corto, no se transcribió")
+            return
+        self._poner_estado("transcribiendo")
+        threading.Thread(target=self._final, args=(audio, self.ws_grabacion), daemon=True).start()
+
+    def _final(self, audio, ws):
+        try:
+            texto, _, _, seg = self.d.transcribir(audio, ws)
+            pego = False
+            if texto:
+                with hilo_uia():
+                    pego = pegar(texto, self.hwnd_destino, self.hwnd)
+            self.q.put(("final", texto, seg, pego))
+        except Exception as e:
+            self.q.put(("error", str(e)))
+
+    def _cargar_modelo(self):
+        try:
+            self.d = Dictado()
+            self.q.put(("cargado",))
+        except Exception as e:
+            self.q.put(("error", f"No cargó el modelo: {e}"))
+
+    # ----- bucle de la UI -----
+    def _manejar(self, m):
+        if m[0] == "alternar":
+            self.alternar()
+        elif m[0] == "cargado":
+            self._poner_estado("listo")
+        elif m[0] == "parcial" and self.estado == "grabando":
+            self._poner_vivo(m[1])
+        elif m[0] == "final":
+            _, texto, seg, pego = m
+            self._poner_estado("listo")
+            # el cuadro de arriba es solo para lo que se está dictando; lo terminado ya queda en el historial
+            self._poner_vivo("Aquí aparece lo que vas diciendo.", tenue=True)
+            if texto:
+                self._cargar_historial()
+                if pego:
+                    self._avisar(f"Pegado y guardado · {seg:.1f} s")
+                else:
+                    self._avisar("No es un chat: copiado, pega con Ctrl+V", 4)
+            else:
+                self._poner_vivo("Aquí aparece lo que vas diciendo.", tenue=True)
+                self._avisar("No se escuchó nada")
+        elif m[0] == "destino":
+            self.lbl_destino.config(text=m[1], fg=m[2])
+        elif m[0] == "error":
+            print(f"[voz] error: {m[1]}")
+            if self.d:
+                self._poner_estado("listo")
+            self._avisar(m[1], 6)
+
+    def _seguir_ventana(self):
+        """Recuerda la última ventana activa que no es esta: ahí se pega y de ahí sale el workspace."""
+        h = user32.GetForegroundWindow()
+        if not h or h == self.hwnd:
+            return
+        self.hwnd_destino = h
+        titulo = titulo_de(h)
+        if titulo == self.titulo_visto:
+            return
+        self.titulo_visto = titulo
+        if self.ws_fijo:
+            return
+        ws = workspace_desde_titulo(titulo)
+        if ws and ws != self.ws:
+            self.ws = ws
+            self._pintar_chip()
+
+    def _vigilar_destino(self):
+        """Hilo: dice en la etiqueta dónde se pegaría, con la misma regla que usa pegar().
+
+        En VS Code el título de la ventana es el del archivo activo aunque el cursor esté en
+        el chat, así que se mira el elemento con el foco, no el título.
+        """
+        ultimo = None
+        with hilo_uia():
+            while True:
+                time.sleep(0.5)
+                h = self.hwnd_destino
+                if not h:
+                    continue
+                try:
+                    if exe_de(h) in EDITORES:
+                        if user32.GetForegroundWindow() != h:
+                            continue  # el foco del editor solo se puede leer si está al frente
+                        chat, nombre = foco_en_chat()
+                        if chat:
+                            msg = (f"Pega en: chat de {nombre}" if nombre else "Pega en: chat", ACENTO)
+                        else:
+                            msg = ("Aquí no pega (no es un chat): solo copia", AMBAR)
+                    else:
+                        titulo = titulo_de(h) or "(ventana sin título)"
+                        msg = ("Pega en: " + (titulo if len(titulo) <= 52 else titulo[:51] + "…"), TENUE)
+                except Exception as e:
+                    print(f"[voz] destino: {e}")
+                    continue
+                if msg != ultimo:
+                    ultimo = msg
+                    self.q.put(("destino", *msg))
+
+    def _animar(self):
+        grabando = self.estado == "grabando"
+        self.niveles.append(min(1.0, self.nivel * 6) ** 0.7 if grabando else 0.0)
+        paso, medio = self.ancho_barras / N_BARRAS, self.alto_barras / 2
+        for i, (barra, nivel) in enumerate(zip(self.barras, self.niveles)):
+            alto = max(self.px(2), nivel * self.alto_barras) / 2
+            self.cv.coords(barra, i * paso + paso * 0.25, medio - alto, i * paso + paso * 0.75, medio + alto)
+            self.cv.itemconfig(barra, fill=ROJO if grabando and nivel > 0.02 else BORDE)
+        if time.monotonic() < self.aviso_hasta:
+            texto, color = self.aviso, TEXTO
+        elif self.estado == "grabando":
+            seg = int(time.monotonic() - self.t_inicio)
+            texto, color = f"Grabando {seg // 60}:{seg % 60:02d} · F9 para terminar", ROJO
+        else:
+            texto, color = {"cargando": "Cargando modelo…", "listo": "F9 o clic para dictar",
+                            "transcribiendo": "Transcribiendo…"}[self.estado], TENUE
+        self.lbl_estado.config(text=texto, fg=color)
+
+    def _tick(self):
+        try:
+            while True:
+                self._manejar(self.q.get_nowait())
+        except queue.Empty:
+            pass
+        self._seguir_ventana()
+        self._animar()
+        self.root.after(40, self._tick)
+
+    def cerrar(self):
+        import keyboard
+
+        keyboard.unhook_all()
+        if self.stream and self.estado == "grabando":
+            self.stream.close()
+        self.root.destroy()
+
+    def correr(self):
+        self.root.mainloop()
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--archivo", help="transcribir un archivo de audio en vez de abrir la ventana")
+    p.add_argument("--workspace", help="ruta del workspace para el vocabulario (con --archivo)")
+    p.add_argument("--accesos", action="store_true", help="crear icono y accesos directos")
+    a = p.parse_args()
+    tema = aplicar_tema(leer_config().get("tema", TEMA_INICIAL))
+    if a.accesos:
+        crear_accesos()
+        return
+    if a.archivo:
+        d = Dictado()
+        ws = Path(a.workspace) if a.workspace else None
+        final, crudo, prompt, seg = d.transcribir(leer_audio(a.archivo), ws)
+        print(f"dispositivo: {d.dispositivo} | {seg:.1f}s")
+        print(f"prompt: {prompt}")
+        print(f"crudo:  {crudo}")
+        print(f"final:  {final}")
+        return
+    if sys.stdout is None:  # pythonw no tiene consola: los mensajes van a un log
+        sys.stdout = sys.stderr = open(RAIZ / "voz.log", "a", encoding="utf-8", buffering=1)
+    mutex = kernel32.CreateMutexW(None, False, "voz_dictado_local")
+    if ctypes.get_last_error() == 183:  # ya hay una ventana abierta: dos pegarían doble
+        return
+    app = App(tema)
+    app.correr()
+    if app.reiniciar:  # cambio de tema: soltar el mutex antes de abrir la ventana nueva
+        kernel32.CloseHandle(mutex)
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve())])
+
+
+if __name__ == "__main__":
+    main()

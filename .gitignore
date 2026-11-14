@@ -1,0 +1,12 @@
+# Entorno y caché
+.venv/
+__pycache__/
+
+# Datos personales de uso (no se versionan)
+historial.jsonl
+voz.log
+config.json
+
+# Generados o respaldos
+voz.ico
+*.bak
