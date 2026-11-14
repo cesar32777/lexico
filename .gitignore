@@ -10,3 +10,6 @@ config.json
 # Generados o respaldos
 voz.ico
 *.bak
+
+# Vocabulario personal (se crea desde vocabulario.ejemplo.md)
+vocabulario.md

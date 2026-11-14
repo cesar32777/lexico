@@ -1,8 +1,11 @@
-"""Dictado local en español con Whisper.
+"""Léxico: dictado local en español con Whisper, pensado para trabajar en VS Code.
 
 F9 (o el botón) empieza a grabar; F9 otra vez transcribe, guarda y pega donde
 esté el cursor. Mientras grabas se ve el texto en vivo. El vocabulario sale de
 ~/.voz/vocabulario.md + <proyecto>/.claude/voz.md del proyecto abierto en VS Code.
+
+Todo corre en esta computadora: el audio y el texto no salen de ella. La única
+conexión que hace la app es bajar el modelo la primera vez, si aún no está en disco.
 
 Uso:
   ~/.voz/iniciar.cmd                                           # ventana de dictado
@@ -29,13 +32,12 @@ from datetime import datetime
 from pathlib import Path
 
 # ---------- Configuración ----------
+NOMBRE = "Léxico"  # título de la ventana y de los accesos directos
 RAIZ = Path.home() / ".voz"
-VOCAB_GLOBAL = RAIZ / "vocabulario.md"
+VOCAB_GLOBAL = RAIZ / "vocabulario.md"  # personal, no se versiona
+VOCAB_EJEMPLO = RAIZ / "vocabulario.ejemplo.md"
 HISTORIAL = RAIZ / "historial.jsonl"
-BASES_WORKSPACES = [
-    Path.home() / "Documents" / "cesar",
-    Path.home() / "Documents" / "Desarrollo Smartshops",
-]
+CARPETAS_PROYECTOS_INICIAL = ["~/Documents"]  # se cambia con "carpetas_proyectos" en config.json
 VOCAB_WORKSPACE = Path(".claude") / "voz.md"
 TECLA = "f9"
 MODELO = "large-v3-turbo"
@@ -80,6 +82,12 @@ def guardar_config(**cambios):
     CONFIG.write_text(json.dumps({**leer_config(), **cambios}, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def carpetas_proyectos():
+    """Dónde se buscan los proyectos (hasta 2 niveles adentro)."""
+    rutas = leer_config().get("carpetas_proyectos") or CARPETAS_PROYECTOS_INICIAL
+    return [Path(r).expanduser() for r in rutas]
+
+
 def aplicar_tema(nombre):
     nombre = nombre if nombre in TEMAS else TEMA_INICIAL
     globals().update(TEMAS[nombre])
@@ -102,6 +110,19 @@ kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD,
                                                 ctypes.POINTER(wintypes.DWORD)]
 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 kernel32.CreateMutexW.restype = wintypes.HANDLE
+user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+user32.FindWindowW.restype = wintypes.HWND
+user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                ctypes.c_int, wintypes.UINT]
+
+
+def traer_al_frente():
+    """Sube la ventana ya abierta por si otra la tapa: sin fijar no hay otra forma de encontrarla,
+    porque no tiene botón en la barra de tareas."""
+    h = user32.FindWindowW("TkTopLevel", NOMBRE)
+    if h and not user32.GetWindowLongPtrW(h, -20) & 0x8:  # WS_EX_TOPMOST: fijada, ya está encima
+        for z in (-1, -2):  # HWND_TOPMOST y luego HWND_NOTOPMOST: sube sin fijarla ni darle el foco
+            user32.SetWindowPos(h, z, 0, 0, 0, 0, 0x13)  # NOSIZE | NOMOVE | NOACTIVATE
 
 
 def _cargar_dlls_cuda():
@@ -181,7 +202,7 @@ def buscar_carpeta(nombre: str):
     if nombre in _cache_ws:
         return _cache_ws[nombre]
     encontrado = None
-    for base in BASES_WORKSPACES:
+    for base in carpetas_proyectos():
         for candidato in [base / nombre, *base.glob(f"*/{nombre}")]:
             if candidato.is_dir():
                 encontrado = candidato
@@ -213,7 +234,7 @@ def listar_workspaces():
     hijos = lambda d: sorted(p for p in d.iterdir() if p.is_dir() and not p.name.startswith(".")
                              and p.name != "node_modules")
     res = []
-    for base in BASES_WORKSPACES:
+    for base in carpetas_proyectos():
         try:
             for d in hijos(base):
                 if es_proyecto(d):
@@ -257,16 +278,24 @@ def fecha_corta(iso):
 
 # ---------- Transcripción ----------
 class Dictado:
-    def __init__(self):
+    def __init__(self, avisar=print):
         _cargar_dlls_cuda()
         from faster_whisper import WhisperModel
+        from faster_whisper.utils import download_model
 
+        # 100 % local: el modelo se lee del disco sin tocar la red. Solo si aún no está
+        # (primera vez) se descarga; es la única conexión que hace la app.
         try:
-            self.modelo = WhisperModel(MODELO, device="cuda", compute_type="float16")
+            ruta = download_model(MODELO, local_files_only=True)
+        except Exception:
+            avisar("Descargando el modelo (1.6 GB, solo esta vez)…")
+            ruta = download_model(MODELO)
+        try:
+            self.modelo = WhisperModel(ruta, device="cuda", compute_type="float16")
             self.dispositivo = "GPU"
         except Exception as e:  # sin CUDA: CPU es más lento pero funciona
             print(f"[voz] CUDA no disponible ({e}); usando CPU")
-            self.modelo = WhisperModel(MODELO, device="cpu", compute_type="int8")
+            self.modelo = WhisperModel(ruta, device="cpu", compute_type="int8")
             self.dispositivo = "CPU"
         self.candado = threading.Lock()  # el parcial y el final no corren a la vez
 
@@ -341,7 +370,7 @@ def dibujar_microfono(im, fondo, trazo):
 
 
 def crear_accesos():
-    """Genera voz.ico y accesos directos 'Voz' en el escritorio y el menú Inicio."""
+    """Genera voz.ico y los accesos directos de la app en el escritorio y el menú Inicio."""
     from PIL import Image
 
     im = Image.new("RGBA", (1024, 1024), (0, 0, 0, 0))
@@ -354,7 +383,8 @@ def crear_accesos():
         capture_output=True, text=True).stdout.strip() or str(Path.home() / "Desktop")
     inicio = Path(os.environ["APPDATA"]) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
     for carpeta in (Path(escritorio), inicio):
-        lnk = carpeta / "Voz.lnk"
+        (carpeta / "Voz.lnk").unlink(missing_ok=True)  # nombre anterior de la app
+        lnk = carpeta / f"{NOMBRE}.lnk"
         ps = (f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{lnk}');"
               f"$s.TargetPath='{pythonw}';$s.Arguments='\"{Path(__file__).resolve()}\"';"
               f"$s.WorkingDirectory='{RAIZ}';$s.IconLocation='{ICONO_ARCHIVO},0';"
@@ -449,7 +479,9 @@ class App:
         self.ws = self.ws_grabacion = self.ws_fijo = None
         self.menu = None
         self.abiertos: set[str] = set()
-        self.lista_visible = True
+        self.lista_visible = False  # las transcripciones empiezan plegadas
+        self.fijada = leer_config().get("fijada", True)  # siempre encima de las demás ventanas
+        self.texto_carga = "Cargando modelo…"
         self.hwnd = self.hwnd_destino = None
         self.titulo_visto = ""
         self.nivel = 0.0
@@ -470,37 +502,36 @@ class App:
         except Exception:
             pass
         self.root = root = tk.Tk()
-        root.title("Voz")
+        root.title(NOMBRE)
         root.overrideredirect(True)
-        root.attributes("-topmost", True)
+        root.attributes("-topmost", self.fijada)
         s = root.winfo_fpixels("1i") / 96
         self.px = px = lambda n: int(round(n * s))
-        ancho, alto = px(380), px(640)
-        self.alto_completo = alto
-        root.geometry(f"{ancho}x{alto}+{root.winfo_screenwidth() - ancho - px(24)}"
-                      f"+{root.winfo_screenheight() - alto - px(72)}")
+        ancho, self.alto_completo = px(380), px(640)
         root.configure(bg=BORDE)
         self.cuerpo = cuerpo = tk.Frame(root, bg=FONDO)
         cuerpo.pack(fill="both", expand=True, padx=1, pady=1)
 
         # Cabecera (también sirve para arrastrar)
         cab = tk.Frame(cuerpo, bg=FONDO)
-        cab.pack(fill="x", padx=px(16), pady=(px(12), 0))
-        titulo = tk.Label(cab, text="Voz", font=("Segoe UI Semibold", 12), fg=TEXTO, bg=FONDO)
+        cab.pack(fill="x", padx=(px(16), px(10)), pady=(px(12), 0))
+        titulo = tk.Label(cab, text=NOMBRE, font=("Segoe UI Semibold", 12), fg=TEXTO, bg=FONDO)
         titulo.pack(side="left")
+        # Los botones se empacan antes que el chip para que un nombre de proyecto largo no los tape
+        self._icono(cab, "", self.cerrar, ROJO).pack(side="right")
+        self.btn_menu = self._icono(cab, "", self._menu_opciones)
+        self.btn_menu.pack(side="right")
+        self.btn_pin = self._icono(cab, "", self._alternar_fijada)
+        self.btn_pin.pack(side="right")
+        self._pintar_pin()
         self.chip = tk.Label(cab, text="", font=("Segoe UI", 9), fg=TENUE, bg=PANEL,
                              padx=px(8), pady=px(2), cursor="hand2")
         self.chip.pack(side="left", padx=px(10))
         self.chip.bind("<Button-1>", lambda e: self._menu_ws())
         self.chip.bind("<Enter>", lambda e: self.chip.config(bg=BORDE))
         self.chip.bind("<Leave>", lambda e: self.chip.config(bg=PANEL))
-        root.bind_all("<Button-1>", self._clic_fuera, add="+")
+        root.bind_all("<Button-1>", self._clic, add="+")
         self._pintar_chip()
-        cerrar = tk.Label(cab, text="✕", font=("Segoe UI", 11), fg=TENUE, bg=FONDO, cursor="hand2", padx=px(4))
-        cerrar.pack(side="right")
-        cerrar.bind("<Button-1>", lambda e: self.cerrar())
-        cerrar.bind("<Enter>", lambda e: cerrar.config(fg=ROJO))
-        cerrar.bind("<Leave>", lambda e: cerrar.config(fg=TENUE))
         for w in (cab, titulo):
             w.bind("<Button-1>", self._ini_arrastre)
             w.bind("<B1-Motion>", self._arrastrar)
@@ -535,28 +566,18 @@ class App:
         self.vivo.tag_configure("tenue", foreground=TENUE)
         self._poner_vivo("Aquí aparece lo que vas diciendo.", tenue=True)
 
-        # Historial
+        # Historial: empieza plegado; la cabecera lo abre y lo cierra (_alternar_lista empaca la lista)
         fila = tk.Frame(cuerpo, bg=FONDO)
-        fila.pack(fill="x", padx=px(16), pady=(px(14), px(2)))
+        fila.pack(fill="x", padx=px(16), pady=(px(14), px(10)))
         self.lbl_hist = tk.Label(fila, text="Transcripciones", font=("Segoe UI Semibold", 10), fg=TEXTO, bg=FONDO,
                                  cursor="hand2")
         self.lbl_hist.pack(side="left")
         self.lbl_hist.bind("<Button-1>", lambda e: self._alternar_lista())
-        self.lnk_todo = self._enlace(fila, "Ocultar", self._alternar_lista)
+        self.lnk_todo = self._enlace(fila, "Mostrar", self._alternar_lista)
         self.lnk_todo.pack(side="right")
-
-        # Pie (se empaca antes que la lista para que la lista ocupe el resto)
-        pie = tk.Frame(cuerpo, bg=FONDO)
-        pie.pack(side="bottom", fill="x", padx=px(16), pady=(px(6), px(12)))
-        self._enlace(pie, "Vocabulario", lambda: self._abrir_en_editor(VOCAB_GLOBAL)).pack(side="left")
-        self._enlace(pie, "Vocabulario del proyecto", self._abrir_vocab_ws).pack(side="left", padx=px(14))
-        self._enlace(pie, "Carpeta", lambda: self._abrir(RAIZ)).pack(side="right")
-        self.lnk_tema = self._enlace(pie, "Tema", self._menu_tema)
-        self.lnk_tema.pack(side="right", padx=px(14))
 
         self.hist = tk.Text(cuerpo, wrap="word", bg=FONDO, fg=TEXTO, bd=0, highlightthickness=0,
                             padx=px(16), pady=px(2), font=("Segoe UI", 10), cursor="arrow", takefocus=0)
-        self.hist.pack(fill="both", expand=True)
         self.hist.tag_configure("meta", font=("Segoe UI", 8), foreground=TENUE, spacing1=px(9))
         self.hist.tag_configure("txt", spacing3=px(3), lmargin1=px(16), lmargin2=px(16))
         self.hist.tag_configure("flecha", font=("Segoe UI", 10))
@@ -566,6 +587,12 @@ class App:
         self.hist.tag_bind("copiar", "<Enter>", lambda e: self.hist.config(cursor="hand2"))
         self.hist.tag_bind("copiar", "<Leave>", lambda e: self.hist.config(cursor="arrow"))
         self._cargar_historial()
+
+        # Abajo a la derecha, con el alto justo de lo que se ve
+        root.update_idletasks()
+        alto = cuerpo.winfo_reqheight() + 2
+        root.geometry(f"{ancho}x{alto}+{root.winfo_screenwidth() - ancho - px(24)}"
+                      f"+{root.winfo_screenheight() - alto - px(72)}")
 
         # No robar el foco: el texto debe pegarse en la ventana donde estabas
         root.update_idletasks()
@@ -601,6 +628,42 @@ class App:
         lbl.bind("<Enter>", lambda e: lbl.config(fg=ACENTO))
         lbl.bind("<Leave>", lambda e: lbl.config(fg=TENUE))
         return lbl
+
+    def _icono(self, padre, glifo, accion, sobre=None):
+        """Botón de la cabecera: un glifo de la fuente de iconos de Windows."""
+        lbl = self.tk.Label(padre, text=glifo, font=("Segoe MDL2 Assets", 10), fg=TENUE, bg=FONDO,
+                            cursor="hand2", padx=self.px(6), pady=self.px(4))
+        lbl.reposo = TENUE  # color cuando el ratón no está encima
+        lbl.bind("<Button-1>", lambda e: accion())
+        lbl.bind("<Enter>", lambda e: lbl.config(fg=sobre or TEXTO))
+        lbl.bind("<Leave>", lambda e: lbl.config(fg=lbl.reposo))
+        return lbl
+
+    # ----- fijar encima de las demás ventanas -----
+    def _pintar_pin(self):
+        self.btn_pin.reposo = ACENTO if self.fijada else TENUE
+        self.btn_pin.config(text="" if self.fijada else "", fg=self.btn_pin.reposo)
+
+    def _alternar_fijada(self):
+        self.fijada = not self.fijada
+        self.root.attributes("-topmost", self.fijada)
+        guardar_config(fijada=self.fijada)
+        self._pintar_pin()
+        self._avisar("Fijada: siempre encima" if self.fijada else "Suelta: otras ventanas pueden taparla")
+
+    def _clic(self, e):
+        """Cualquier clic en la ventana: la sube si no está fijada y cierra el menú si fue fuera de él."""
+        try:
+            if not self.fijada:  # no toma el foco, así que Windows no la sube sola al hacerle clic
+                self.root.attributes("-topmost", True)
+                self.root.attributes("-topmost", False)
+        except self.tk.TclError:  # el clic fue en cerrar: la ventana ya no existe
+            return
+        if not self.menu:
+            return
+        w = str(e.widget)
+        if not (w.startswith(str(self.menu)) or w == str(self.menu_ancla)):
+            self._cerrar_menu()
 
     def _ini_arrastre(self, e):
         self._dx, self._dy = e.x_root - self.root.winfo_x(), e.y_root - self.root.winfo_y()
@@ -671,13 +734,13 @@ class App:
         abajo = r.winfo_y() + r.winfo_height()
         self.lista_visible = not self.lista_visible
         if self.lista_visible:
-            self.hist.pack(fill="both", expand=True)
+            self.hist.pack(fill="both", expand=True, pady=(0, self.px(10)))
             alto = self.alto_completo
         else:
             self.hist.pack_forget()
             r.update_idletasks()
             alto = self.cuerpo.winfo_reqheight() + 2
-        r.geometry(f"{r.winfo_width()}x{alto}+{r.winfo_x()}+{abajo - alto}")
+        r.geometry(f"{r.winfo_width()}x{alto}+{r.winfo_x()}+{max(0, abajo - alto)}")
         self._pintar_cabecera_lista()
 
     def _copiar(self, i):
@@ -697,42 +760,56 @@ class App:
         self.chip.config(text=texto, fg=color)
 
     def _menu_ws(self):
-        opciones = [("Automático (el último de VS Code)", None)] + listar_workspaces()
-        self._menu(self.chip, opciones, self.ws_fijo, self._elegir_ws)
+        opciones = [("Automático (el último de VS Code)", None, not self.ws_fijo)]
+        opciones += [(nombre, ruta, ruta == self.ws_fijo) for nombre, ruta in listar_workspaces()]
+        self._menu(self.chip, opciones, self._elegir_ws)
 
-    def _menu_tema(self):
-        self._menu(self.lnk_tema, [(n, n) for n in TEMAS], self.tema, self._elegir_tema, arriba=True)
+    def _menu_opciones(self):
+        """El menú de las tres barras: vocabularios, carpeta de datos y tema."""
+        opciones = [("Vocabulario", lambda: self._abrir_en_editor(VOCAB_GLOBAL), False),
+                    ("Vocabulario del proyecto", self._abrir_vocab_ws, False),
+                    ("Carpeta", lambda: self._abrir(RAIZ), False),
+                    "Tema"]
+        opciones += [(n, lambda n=n: self._elegir_tema(n), n == self.tema) for n in TEMAS]
+        self._menu(self.btn_menu, opciones, lambda accion: accion())
 
-    def _menu(self, ancla, opciones, actual, al_elegir, arriba=False):
-        if self.menu:
-            self._cerrar_menu()
+    def _menu(self, ancla, opciones, al_elegir):
+        """Lista desplegable bajo `ancla`. Cada opción es (nombre, valor, activa); un texto suelto
+        es el título de un grupo. Clic otra vez en el ancla la cierra."""
+        era_de = self.menu_ancla if self.menu else None
+        self._cerrar_menu()
+        if era_de is ancla:
             return
         tk, px = self.tk, self.px
         self.menu = marco = tk.Frame(self.cuerpo, bg=BORDE)
         self.menu_ancla = ancla
         dentro = tk.Frame(marco, bg=PANEL)
         dentro.pack(padx=1, pady=1)
-        for nombre, valor in opciones:
-            activo = valor == actual
-            fila = tk.Label(dentro, text=("✓  " if activo else "     ") + nombre, anchor="w",
-                            font=("Segoe UI", 9), fg=ACENTO if activo else TEXTO, bg=PANEL,
+        for opcion in opciones:
+            if isinstance(opcion, str):
+                tk.Frame(dentro, bg=BORDE, height=1).pack(fill="x", pady=(px(4), px(2)))
+                tk.Label(dentro, text=opcion, anchor="w", font=("Segoe UI", 8), fg=TENUE, bg=PANEL,
+                         padx=px(10), pady=px(3)).pack(fill="x")
+                continue
+            nombre, valor, activa = opcion
+            fila = tk.Label(dentro, text=("✓  " if activa else "     ") + nombre, anchor="w",
+                            font=("Segoe UI", 9), fg=ACENTO if activa else TEXTO, bg=PANEL,
                             padx=px(10), pady=px(5), cursor="hand2")
             fila.pack(fill="x")
-            fila.bind("<Button-1>", lambda e, v=valor: al_elegir(v))
+            fila.bind("<Button-1>", lambda e, v=valor: (self._cerrar_menu(), al_elegir(v)))
             fila.bind("<Enter>", lambda e, f=fila: f.config(bg=HOVER))
             fila.bind("<Leave>", lambda e, f=fila: f.config(bg=PANEL))
+        marco.update_idletasks()
+        ancho, alto = marco.winfo_reqwidth(), marco.winfo_reqheight()
         x = ancla.winfo_rootx() - self.cuerpo.winfo_rootx()
-        y = ancla.winfo_rooty() - self.cuerpo.winfo_rooty()
-        if arriba:
-            marco.update_idletasks()
-            y -= marco.winfo_reqheight() + px(4)
-        else:
-            y += ancla.winfo_height() + px(4)
-        marco.place(x=x, y=y)
+        y = ancla.winfo_rooty() - self.cuerpo.winfo_rooty() + ancla.winfo_height() + px(4)
+        if y + alto > self.cuerpo.winfo_height() and not self.lista_visible:
+            self._alternar_lista()  # no cabe con la lista plegada: se abre para darle espacio
+        # sin salirse por la derecha (el menú de las tres barras está pegado al borde)
+        marco.place(x=max(0, min(x, self.cuerpo.winfo_width() - ancho - px(8))), y=y)
         marco.lift()
 
     def _elegir_tema(self, nombre):
-        self._cerrar_menu()
         if nombre == self.tema:
             return
         if self.estado in ("grabando", "transcribiendo"):
@@ -747,13 +824,6 @@ class App:
             self.menu.destroy()
             self.menu = None
 
-    def _clic_fuera(self, e):
-        if not self.menu:
-            return
-        w = str(e.widget)
-        if not (w.startswith(str(self.menu)) or w == str(self.menu_ancla)):
-            self._cerrar_menu()
-
     def _elegir_ws(self, ruta):
         self.ws_fijo = ruta
         if ruta:
@@ -761,7 +831,6 @@ class App:
         else:  # automático: vuelve a leer el título de la última ventana
             self.titulo_visto = ""
             self.ws = workspace_desde_titulo(titulo_de(self.hwnd_destino)) if self.hwnd_destino else None
-        self._cerrar_menu()
         self._pintar_chip()
 
     # ----- abrir archivos -----
@@ -787,7 +856,7 @@ class App:
         ruta = self.ws / VOCAB_WORKSPACE
         if not ruta.is_file():
             ruta.parent.mkdir(parents=True, exist_ok=True)
-            ruta.write_text("# Vocabulario de voz de este workspace (lo lee ~/.voz/voz.py)\n\n"
+            ruta.write_text(f"# Vocabulario de voz de este workspace (lo lee {NOMBRE})\n\n"
                             "## Palabras\n\n\n## Reemplazos\n", encoding="utf-8")
         self._abrir_en_editor(ruta)
 
@@ -889,7 +958,7 @@ class App:
 
     def _cargar_modelo(self):
         try:
-            self.d = Dictado()
+            self.d = Dictado(lambda texto: setattr(self, "texto_carga", texto))
             self.q.put(("cargado",))
         except Exception as e:
             self.q.put(("error", f"No cargó el modelo: {e}"))
@@ -987,7 +1056,7 @@ class App:
             seg = int(time.monotonic() - self.t_inicio)
             texto, color = f"Grabando {seg // 60}:{seg % 60:02d} · F9 para terminar", ROJO
         else:
-            texto, color = {"cargando": "Cargando modelo…", "listo": "F9 o clic para dictar",
+            texto, color = {"cargando": self.texto_carga, "listo": "F9 o clic para dictar",
                             "transcribiendo": "Transcribiendo…"}[self.estado], TENUE
         self.lbl_estado.config(text=texto, fg=color)
 
@@ -1034,8 +1103,11 @@ def main():
         return
     if sys.stdout is None:  # pythonw no tiene consola: los mensajes van a un log
         sys.stdout = sys.stderr = open(RAIZ / "voz.log", "a", encoding="utf-8", buffering=1)
+    if not VOCAB_GLOBAL.exists() and VOCAB_EJEMPLO.exists():  # primera vez: cada quien arma el suyo
+        shutil.copyfile(VOCAB_EJEMPLO, VOCAB_GLOBAL)
     mutex = kernel32.CreateMutexW(None, False, "voz_dictado_local")
     if ctypes.get_last_error() == 183:  # ya hay una ventana abierta: dos pegarían doble
+        traer_al_frente()
         return
     app = App(tema)
     app.correr()
