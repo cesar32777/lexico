@@ -32,7 +32,8 @@ El último comando crea el acceso directo "Léxico" en el escritorio y el menú 
 
 ## Uso
 
-- **F9** (o clic en el micrófono) empieza a grabar; **F9** otra vez transcribe y pega donde está el cursor. Mientras hablas se ve el texto en vivo.
+- **F9** (o clic en el micrófono) empieza a grabar; **F9** otra vez transcribe y pega donde está el cursor. Mientras hablas se ve el texto en vivo y el micrófono late en rojo, sin sonidos.
+- **Mayús+F9** (o el botón de pausa junto al micrófono) apaga el micrófono sin terminar el dictado: lo dicho se queda en el cuadro. Otra vez para seguir hablando; **F9** lo envía completo y limpia el cuadro.
 - En un editor de código solo pega si el cursor está en un chat. Si no, deja el texto copiado para pegarlo con Ctrl+V.
 - **Proyecto** (arriba): de qué proyecto se toma el vocabulario. En automático sigue al último VS Code que usaste.
 - **Alfiler**: deja la ventana siempre encima de las demás, o la suelta para que otras puedan taparla.

@@ -1,7 +1,8 @@
 """Léxico: dictado local en español con Whisper, pensado para trabajar en VS Code.
 
 F9 (o el botón) empieza a grabar; F9 otra vez transcribe, guarda y pega donde
-esté el cursor. Mientras grabas se ve el texto en vivo. El vocabulario sale de
+esté el cursor. Mientras grabas se ve el texto en vivo. Mayús+F9 (o el botón de
+pausa) apaga el micrófono sin perder lo dictado. El vocabulario sale de
 ~/.voz/vocabulario.md + <proyecto>/.claude/voz.md del proyecto abierto en VS Code.
 
 Todo corre en esta computadora: el audio y el texto no salen de ella. La única
@@ -17,6 +18,7 @@ import ctypes
 import importlib.util
 import io
 import json
+import math
 import os
 import queue
 import re
@@ -25,7 +27,6 @@ import subprocess
 import sys
 import threading
 import time
-import winsound
 from collections import deque
 from ctypes import wintypes
 from datetime import datetime
@@ -58,9 +59,10 @@ TEMAS = {
     "Oscuro": dict(FONDO="#16171b", PANEL="#1e2026", BORDE="#2b2e37", HOVER="#23262e", TEXTO="#ececf1",
                    TENUE="#8a8f9c", ACENTO="#6c8cff", ROJO="#ff5c5c", AMBAR="#f0a63a", GRIS="#3a3d46",
                    ICONO="#ffffff"),
-    # Colores de Monokai Pro (Filter Spectrum), sacados del tema instalado en VS Code
+    # Colores de Monokai Pro (Filter Spectrum), sacados del tema instalado en VS Code. El rojo no es
+    # el del tema (#fc618d, que es rosa): al grabar tiene que verse rojo.
     "Monokai Pro": dict(FONDO="#191919", PANEL="#222222", BORDE="#363537", HOVER="#262527", TEXTO="#f7f1ff",
-                        TENUE="#8b888f", ACENTO="#fce566", ROJO="#fc618d", AMBAR="#fd9353", GRIS="#525053",
+                        TENUE="#8b888f", ACENTO="#fce566", ROJO="#ff4040", AMBAR="#fd9353", GRIS="#525053",
                         ICONO="#222222"),
     "Claro": dict(FONDO="#f6f6f8", PANEL="#ffffff", BORDE="#dcdde3", HOVER="#ececf1", TEXTO="#1d1e22",
                   TENUE="#6b6f7b", ACENTO="#3d63e6", ROJO="#e0444a", AMBAR="#d98a14", GRIS="#b9bcc6",
@@ -69,6 +71,8 @@ TEMAS = {
 TEMA_INICIAL = "Oscuro"
 FONDO = PANEL = BORDE = HOVER = TEXTO = TENUE = ACENTO = ROJO = AMBAR = GRIS = ICONO = ""
 N_BARRAS = 40
+N_AURA = 12  # cuadros del resplandor que late alrededor del micrófono al grabar
+PULSO = 1.4  # segundos que dura cada latido
 
 
 def leer_config():
@@ -393,8 +397,10 @@ def crear_accesos():
         print(f"creado: {lnk}")
 
 
-def beep(freq):
-    threading.Thread(target=winsound.Beep, args=(freq, 70), daemon=True).start()
+def mezclar(a, b, t):
+    """Color intermedio entre dos "#rrggbb": t=0 da `a` y t=1 da `b`."""
+    ca, cb = (tuple(int(c[i:i + 2], 16) for i in (1, 3, 5)) for c in (a, b))
+    return "#" + "".join(f"{round(x + (y - x) * t):02x}" for x, y in zip(ca, cb))
 
 
 def exe_de(hwnd):
@@ -472,7 +478,7 @@ class App:
         self.tema, self.reiniciar = tema, False
         self.menu_ancla = None
         self.q = queue.Queue()  # los hilos mandan aquí; solo el hilo de Tk toca la UI
-        self.estado = "cargando"  # cargando | listo | grabando | transcribiendo
+        self.estado = "cargando"  # cargando | listo | grabando | pausado | transcribiendo
         self.d = None
         self.bloques, self.stream, self.gen = [], None, 0
         self.tecla_abajo = False
@@ -486,7 +492,8 @@ class App:
         self.titulo_visto = ""
         self.nivel = 0.0
         self.niveles = deque([0.0] * N_BARRAS, maxlen=N_BARRAS)
-        self.t_inicio = 0.0
+        self.t_inicio = self.t_grabado = 0.0  # inicio del tramo actual y segundos de los tramos ya pausados
+        self.i_aura = -1
         self.aviso, self.aviso_hasta = "", 0.0
         self.entradas = []
         self._construir()
@@ -537,12 +544,19 @@ class App:
             w.bind("<B1-Motion>", self._arrastrar)
 
         # Botón de micrófono
-        tam = px(84)
-        self.imgs = {e: self._imagen_boton(c, tam) for e, c in
-                     (("cargando", GRIS), ("listo", ACENTO), ("grabando", ROJO), ("transcribiendo", AMBAR))}
+        # Todas las imágenes llevan el mismo margen alrededor (ahí cabe el aura) para que nada se mueva.
+        tam, margen = px(84), px(12)
+        self.aura = [self._imagen_boton(ROJO, tam, margen, 0.15 + 0.85 * i / (N_AURA - 1)) for i in range(N_AURA)]
+        self.imgs = {e: self._imagen_boton(c, tam, margen) for e, c in
+                     (("cargando", GRIS), ("listo", ACENTO), ("pausado", mezclar(ROJO, FONDO, 0.55)),
+                      ("transcribiendo", AMBAR))}
+        self.imgs["grabando"] = self.aura[0]
         self.boton = tk.Label(cuerpo, image=self.imgs["cargando"], bg=FONDO, cursor="hand2", bd=0)
-        self.boton.pack(pady=(px(14), px(8)))
+        self.boton.pack(pady=(px(2), 0))
         self.boton.bind("<Button-1>", lambda e: self.alternar())
+        # Pausa: solo se ve mientras hay un dictado abierto (_poner_estado lo pone y lo quita)
+        self.btn_pausa = self._icono(cuerpo, "", self.pausar)
+        self.btn_pausa.config(font=("Segoe MDL2 Assets", 13))
 
         # Barras de nivel
         self.ancho_barras, self.alto_barras = px(6) * N_BARRAS, px(34)
@@ -613,13 +627,25 @@ class App:
         keyboard.on_press_key(TECLA, self._tecla_abajo, suppress=True)
         keyboard.on_release_key(TECLA, self._tecla_arriba, suppress=True)
 
-    def _imagen_boton(self, color, tam):
-        """Círculo con micrófono, dibujado a 4x y reducido para que salga suave."""
-        from PIL import Image
+    def _imagen_boton(self, color, tam, margen=0, aura=0.0):
+        """Círculo con micrófono, dibujado a 4x y reducido para que salga suave.
 
+        Alrededor queda un `margen` del color del fondo; `aura` (0 a 1) lo llena con un resplandor
+        del mismo color del círculo, más grande e intenso cuanto mayor es.
+        """
+        from PIL import Image, ImageDraw, ImageFilter
+
+        n, m = tam * 4, margen * 4
+        im = Image.new("RGB", (n + 2 * m, n + 2 * m), FONDO)
+        if aura:
+            halo = Image.new("L", im.size, 0)
+            sale = m * (0.15 + 0.3 * aura)  # cuánto asoma del círculo; el desenfoque no llega al borde
+            ImageDraw.Draw(halo).ellipse((m - sale, m - sale, m + n + sale, m + n + sale), fill=int(230 * aura))
+            im.paste(color, mask=halo.filter(ImageFilter.GaussianBlur(m * 0.17)))
+        disco = dibujar_microfono(Image.new("RGBA", (n, n), (0, 0, 0, 0)), color, ICONO)
+        im.paste(disco, (m, m), disco)
         buf = io.BytesIO()
-        im = Image.new("RGB", (tam * 4, tam * 4), FONDO)
-        dibujar_microfono(im, color, ICONO).resize((tam, tam), Image.LANCZOS).save(buf, "PNG")
+        im.resize((tam + 2 * margen, tam + 2 * margen), Image.LANCZOS).save(buf, "PNG")
         return self.tk.PhotoImage(data=base64.b64encode(buf.getvalue()))
 
     def _enlace(self, padre, texto, accion):
@@ -812,7 +838,7 @@ class App:
     def _elegir_tema(self, nombre):
         if nombre == self.tema:
             return
-        if self.estado in ("grabando", "transcribiendo"):
+        if self.estado in ("grabando", "pausado", "transcribiendo"):
             self._avisar("Termina el dictado antes de cambiar el tema")
             return
         guardar_config(tema=nombre)
@@ -865,24 +891,43 @@ class App:
 
     def _poner_estado(self, estado):
         self.estado = estado
+        self.i_aura = -1  # al grabar, _animar va cambiando la imagen para que el aura lata
         self.boton.config(image=self.imgs[estado])
+        if estado in ("grabando", "pausado"):
+            self.btn_pausa.config(text="" if estado == "grabando" else "")  # pausa | seguir
+            self.btn_pausa.place(in_=self.boton, relx=1.0, rely=0.5, anchor="w", x=self.px(2))
+        else:
+            self.btn_pausa.place_forget()
 
     # ----- teclado (hilo de keyboard: solo encola) -----
     def _tecla_abajo(self, _):
         if self.tecla_abajo:
             return  # autorepetición mientras la tecla sigue abajo
         self.tecla_abajo = True
-        self.q.put(("alternar",))
+        mayus = user32.GetAsyncKeyState(0x10) & 0x8000  # VK_SHIFT
+        self.q.put(("pausar",) if mayus else ("alternar",))
 
     def _tecla_arriba(self, _):
         self.tecla_abajo = False
 
     # ----- grabación -----
     def alternar(self):
+        """F9 o clic en el micrófono: empieza el dictado o lo termina (también desde la pausa)."""
         if self.estado == "listo":
             self._iniciar()
-        elif self.estado == "grabando":
+        elif self.estado in ("grabando", "pausado"):
             self._detener()
+
+    def pausar(self):
+        """Mayús+F9 o el botón de pausa: apaga o vuelve a encender el micrófono sin terminar el
+        dictado. Lo grabado y el texto en vivo se conservan hasta que se termina con F9."""
+        if self.estado == "grabando":
+            self._cerrar_stream()
+            self.t_grabado += time.monotonic() - self.t_inicio
+            self._poner_estado("pausado")
+        elif self.estado == "pausado" and self._abrir_stream():
+            self.t_inicio = time.monotonic()
+            self._poner_estado("grabando")
 
     def _callback_audio(self, indata, frames, t, status):
         self.bloques.append(indata.copy())
@@ -894,33 +939,53 @@ class App:
         bloques = list(self.bloques)
         return np.concatenate(bloques)[:, 0] if bloques else None
 
-    def _iniciar(self):
+    def _abrir_stream(self):
+        """Enciende el micrófono; lo que llega se suma a self.bloques. Devuelve False si no pudo."""
         import sounddevice as sd
 
+        s = None
+        try:
+            s = sd.InputStream(samplerate=SR, channels=1, dtype="float32", callback=self._callback_audio)
+            s.start()
+        except Exception as e:
+            if s:  # se creó pero no arrancó: sin cerrarlo se queda abierto hasta salir de la app
+                s.close()
+            self._avisar(f"Micrófono: {e}", 5)
+            return False
+        self.stream = s
+        return True
+
+    def _cerrar_stream(self):
+        if self.stream:
+            self.stream.stop()
+            self.stream.close()
+            self.stream = None
+        self.nivel = 0.0
+
+    def _iniciar(self):
         self.ws_grabacion = self.ws
         self.bloques = []
-        try:
-            self.stream = sd.InputStream(samplerate=SR, channels=1, dtype="float32",
-                                         callback=self._callback_audio)
-            self.stream.start()
-        except Exception as e:
-            self._avisar(f"Micrófono: {e}", 5)
+        if not self._abrir_stream():
             return
         self.gen += 1
-        self.t_inicio = time.monotonic()
+        self.t_inicio, self.t_grabado = time.monotonic(), 0.0
         self._poner_estado("grabando")
         self._poner_vivo("Escuchando…", tenue=True)
-        beep(880)
         threading.Thread(target=self._bucle_parcial, args=(self.gen,), daemon=True).start()
 
     def _bucle_parcial(self, gen):
         """Vuelve a transcribir lo grabado hasta ahora para mostrarlo en vivo."""
-        vigente = lambda: self.estado == "grabando" and self.gen == gen
+        vigente = lambda: self.estado in ("grabando", "pausado") and self.gen == gen
+        visto = 0
         while vigente():
             time.sleep(0.7)
+            n = len(self.bloques)
+            if not vigente() or n == visto:
+                continue  # en pausa no llega audio: tras la última pasada el texto se queda como está
             audio = self._audio()
-            if not vigente() or audio is None or len(audio) < SR:
+            if audio is None or len(audio) < SR:
                 continue
+            visto = n
             prefijo = ""
             if len(audio) > SR * 45:  # dictados largos: la vista previa solo sigue lo último
                 audio, prefijo = audio[-SR * 30:], "… "
@@ -933,10 +998,7 @@ class App:
                 self.q.put(("parcial", prefijo + texto))
 
     def _detener(self):
-        self.stream.stop()
-        self.stream.close()
-        self.nivel = 0.0
-        beep(440)
+        self._cerrar_stream()
         audio = self._audio()
         if audio is None or len(audio) < SR * 0.3:
             self._poner_estado("listo")
@@ -967,9 +1029,11 @@ class App:
     def _manejar(self, m):
         if m[0] == "alternar":
             self.alternar()
+        elif m[0] == "pausar":
+            self.pausar()
         elif m[0] == "cargado":
             self._poner_estado("listo")
-        elif m[0] == "parcial" and self.estado == "grabando":
+        elif m[0] == "parcial" and self.estado in ("grabando", "pausado"):
             self._poner_vivo(m[1])
         elif m[0] == "final":
             _, texto, seg, pego = m
@@ -1050,11 +1114,19 @@ class App:
             alto = max(self.px(2), nivel * self.alto_barras) / 2
             self.cv.coords(barra, i * paso + paso * 0.25, medio - alto, i * paso + paso * 0.75, medio + alto)
             self.cv.itemconfig(barra, fill=ROJO if grabando and nivel > 0.02 else BORDE)
+        if grabando:  # el aura late: sube y baja de intensidad una vez por PULSO
+            fase = (time.monotonic() - self.t_inicio) % PULSO / PULSO
+            i = round((0.5 - 0.5 * math.cos(2 * math.pi * fase)) * (N_AURA - 1))
+            if i != self.i_aura:
+                self.i_aura = i
+                self.boton.config(image=self.aura[i])
+        seg = int(self.t_grabado + (time.monotonic() - self.t_inicio if grabando else 0))
         if time.monotonic() < self.aviso_hasta:
             texto, color = self.aviso, TEXTO
-        elif self.estado == "grabando":
-            seg = int(time.monotonic() - self.t_inicio)
+        elif grabando:
             texto, color = f"Grabando {seg // 60}:{seg % 60:02d} · F9 para terminar", ROJO
+        elif self.estado == "pausado":
+            texto, color = f"En pausa {seg // 60}:{seg % 60:02d} · F9 para enviar", AMBAR
         else:
             texto, color = {"cargando": self.texto_carga, "listo": "F9 o clic para dictar",
                             "transcribiendo": "Transcribiendo…"}[self.estado], TENUE
@@ -1074,7 +1146,7 @@ class App:
         import keyboard
 
         keyboard.unhook_all()
-        if self.stream and self.estado == "grabando":
+        if self.stream:
             self.stream.close()
         self.root.destroy()
 
