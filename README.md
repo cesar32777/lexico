@@ -19,7 +19,7 @@ Internet solo hace falta dos veces, al instalar:
 
 ## Instalación
 
-El repo puede quedar en cualquier carpeta: la app guarda sus datos (historial, vocabulario, configuración y log) junto a `voz.py`.
+El repo puede quedar en cualquier carpeta: la app guarda sus datos (historial, audio de cada dictado, vocabulario, configuración y log) junto a `voz.py`.
 
 ```
 git clone https://github.com/cesar32777/lexico C:\anticesar\lexico
@@ -38,7 +38,7 @@ El último comando crea el acceso directo "Léxico" en el escritorio y el menú 
 - **Proyecto** (arriba): de qué proyecto se toma el vocabulario. En automático sigue al último VS Code que usaste.
 - **Alfiler**: deja la ventana siempre encima de las demás, o la suelta para que otras puedan taparla.
 - **Menú ≡**: abre los vocabularios y la carpeta de datos, y cambia el tema.
-- **Transcripciones**: el historial. Empieza plegado; clic para abrirlo y copiar o corregir cualquier dictado. Al corregir, las palabras que cambias se agregan como reemplazos a `vocabulario.md` y ya se aplican en el siguiente dictado.
+- **Transcripciones**: el historial. Empieza plegado; clic para abrirlo y copiar o corregir cualquier dictado. Al corregir, las palabras que cambias se agregan como reemplazos a `vocabulario.md` y ya se aplican en el siguiente dictado. El audio de cada dictado se guarda en `audios/` (unos 2 MB por minuto), para medir los errores y más adelante adaptar el modelo a tu voz.
 
 ## Vocabulario
 

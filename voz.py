@@ -6,7 +6,8 @@ pausa) apaga el micrófono sin perder lo dictado. El vocabulario sale de
 vocabulario.md (junto a voz.py) + <proyecto>/.claude/voz.md del proyecto abierto en VS Code.
 Al corregir un dictado en el historial, lo que cambias se agrega solo a los reemplazos de vocabulario.md.
 
-Todo corre en esta computadora: el audio y el texto no salen de ella. La única
+Todo corre en esta computadora: el audio y el texto no salen de ella. Cada dictado queda en
+historial.jsonl y su audio en audios/, para medir errores y adaptar el modelo a tu voz. La única
 conexión que hace la app es bajar el modelo la primera vez, si aún no está en disco.
 
 Uso:
@@ -41,6 +42,7 @@ RAIZ = Path(__file__).resolve().parent  # código y datos personales viven junto
 VOCAB_GLOBAL = RAIZ / "vocabulario.md"  # personal, no se versiona
 VOCAB_EJEMPLO = RAIZ / "vocabulario.ejemplo.md"
 HISTORIAL = RAIZ / "historial.jsonl"
+AUDIOS = RAIZ / "audios"  # un WAV por dictado, para medir y adaptar el modelo a tu voz; no se versiona
 CARPETAS_PROYECTOS_INICIAL = ["~/Documents"]  # se cambia con "carpetas_proyectos" en config.json
 VOCAB_WORKSPACE = Path(".claude") / "voz.md"
 TECLA = "f9"
@@ -439,14 +441,40 @@ class Dictado:
         final = aplicar_reemplazos(crudo, reemplazos)
         segundos = time.perf_counter() - t0
         if final:
+            fecha = datetime.now()
             with _candado_historial, HISTORIAL.open("a", encoding="utf-8") as f:
                 f.write(json.dumps({
-                    "fecha": datetime.now().isoformat(timespec="seconds"),
+                    "fecha": fecha.isoformat(timespec="seconds"),
                     "workspace": ws.name if ws else None,
                     "crudo": crudo,
                     "final": final,
+                    "audio": guardar_audio(audio, fecha),
                 }, ensure_ascii=False) + "\n")
         return final, crudo, prompt, segundos
+
+
+def guardar_audio(audio, fecha):
+    """Guarda el dictado en audios/ como WAV de 16 kHz y 16 bits (~2 MB por minuto). Devuelve el nombre
+    del archivo, o None si no se pudo: el dictado no se pierde por eso."""
+    import wave
+
+    import numpy as np
+
+    try:
+        AUDIOS.mkdir(exist_ok=True)
+        base = f"{fecha:%Y-%m-%d_%H-%M-%S}"
+        ruta, n = AUDIOS / f"{base}.wav", 2
+        while ruta.exists():
+            ruta, n = AUDIOS / f"{base}_{n}.wav", n + 1
+        with wave.open(str(ruta), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(SR)
+            w.writeframes((np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes())
+        return ruta.name
+    except OSError as e:
+        print(f"[voz] no se guardó el audio: {e}")
+        return None
 
 
 def leer_audio(ruta):

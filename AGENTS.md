@@ -7,7 +7,7 @@ Léxico es una app de dictado por voz local para Windows (Whisper `large-v3-turb
 - **100 % local:** la app no hace conexiones de red; la única permitida es bajar el modelo la primera vez. No agregar telemetría, actualizador ni llamadas a servicios.
 - **Alcance del producto:** solo dictado para programar (VS Code y editores parecidos, vocabulario por proyecto). No ampliarlo a otros usos.
 - **Rutas:** `RAIZ` en `voz.py` es la carpeta del propio script; los datos personales se guardan ahí, junto al código. Todo vive en `C:\anticesar\lexico` (disco C, SSD); el modelo queda en la caché de Hugging Face (`~/.cache/huggingface`, también en C).
-- **Datos personales:** `historial.jsonl`, `vocabulario.md`, `config.json` y `voz.log` no se versionan ni se copian fuera de esta máquina. Las pruebas no escriben en el historial real (redirigir `voz.HISTORIAL` a un archivo temporal).
+- **Datos personales:** `historial.jsonl`, `audios/`, `vocabulario.md`, `config.json` y `voz.log` no se versionan ni se copian fuera de esta máquina. Las pruebas no escriben en el historial real (redirigir `voz.HISTORIAL` y `voz.AUDIOS` a una carpeta temporal).
 - **Hilos:** solo el hilo de Tk toca la ventana; los demás hilos mandan mensajes por `self.q`. La ventana no roba el foco (`WS_EX_NOACTIVATE`): el texto se pega en la ventana donde estaba el cursor.
 - **Colores:** salen de `TEMAS`; un color nuevo se agrega a los tres temas.
 - **Documentación:** un cambio de uso se refleja en `README.md` (sección Uso) y en el docstring de `voz.py`.
@@ -31,7 +31,8 @@ El workspace es el repo `cesar32777/lexico` (privado, rama `main`), clonado en `
 - **Fuera del repo (solo en esta máquina, ignorados):**
   - `vocabulario.md`: vocabulario global personal.
   - `config.json`: tema, carpetas de proyectos y ventana fijada.
-  - `historial.jsonl`: todas las transcripciones (`crudo`, `final` y, si se corrigió, `corregido`).
+  - `historial.jsonl`: todas las transcripciones (`crudo`, `final`, `audio` y, si se corrigió, `corregido`).
+  - `audios/`: el WAV de cada dictado (16 kHz, ~2 MB por minuto), nombrado por fecha.
   - `voz.log`: errores de la app cuando corre sin consola.
   - `voz.ico`: icono generado por `voz.py --accesos`.
   - `.venv/`, `__pycache__/` y `*.bak`.

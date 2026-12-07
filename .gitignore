@@ -4,6 +4,7 @@ __pycache__/
 
 # Datos personales de uso (no se versionan)
 historial.jsonl
+audios/
 voz.log
 config.json
 
