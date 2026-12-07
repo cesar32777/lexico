@@ -4,6 +4,7 @@ F9 (o el botón) empieza a grabar; F9 otra vez transcribe, guarda y pega donde
 esté el cursor. Mientras grabas se ve el texto en vivo. Mayús+F9 (o el botón de
 pausa) apaga el micrófono sin perder lo dictado. El vocabulario sale de
 vocabulario.md (junto a voz.py) + <proyecto>/.claude/voz.md del proyecto abierto en VS Code.
+Al corregir un dictado en el historial, lo que cambias se agrega solo a los reemplazos de vocabulario.md.
 
 Todo corre en esta computadora: el audio y el texto no salen de ella. La única
 conexión que hace la app es bajar el modelo la primera vez, si aún no está en disco.
@@ -15,6 +16,7 @@ Uso:
 import argparse
 import base64
 import ctypes
+import difflib
 import importlib.util
 import io
 import json
@@ -27,6 +29,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from collections import deque
 from ctypes import wintypes
 from datetime import datetime
@@ -170,23 +173,88 @@ def vocab_workspace(ws: Path | None):
 
 
 def armar_prompt(terminos):
+    """Whisper toma el prompt como lo dicho justo antes: una frase normal le sirve más que una lista
+    (medido con voz sintética: 34 de 41 términos bien escritos contra 32 con "Vocabulario: a, b, c.")."""
     vistos, unicos = set(), []
     for t in terminos:
         if t.lower() not in vistos:
             vistos.add(t.lower())
             unicos.append(t)
-    prompt = "Vocabulario: "
+    inicio, cierre = "Hoy estuve trabajando con ", ". Ahora sigo con lo siguiente."
+    elegidos, largo = [], len(inicio) + len(cierre)
     for t in unicos:
-        if len(prompt) + len(t) + 2 > MAX_PROMPT_CHARS:
+        if largo + len(t) + 2 > MAX_PROMPT_CHARS:
             break
-        prompt += t + ", "
-    return prompt.rstrip(", ") + "."
+        elegidos.append(t)
+        largo += len(t) + 2
+    if not elegidos:
+        return None
+    lista = elegidos[0] if len(elegidos) == 1 else f"{', '.join(elegidos[:-1])} y {elegidos[-1]}"
+    return inicio + lista + cierre
 
 
 def aplicar_reemplazos(texto, reemplazos):
     for mal, bien in reemplazos:
-        texto = re.sub(r"(?<!\w)" + re.escape(mal) + r"(?!\w)", bien, texto, flags=re.IGNORECASE)
+        # entre palabras también acepta coma, punto y coma o dos puntos: "TikToks, Chapel" -> "TikTok Shop"
+        patron = r"[,;:]?\s+".join(re.escape(p) for p in mal.split())
+        texto = re.sub(r"(?<!\w)" + patron + r"(?!\w)", bien, texto, flags=re.IGNORECASE)
     return texto
+
+
+# ---------- Aprender de las correcciones ----------
+# Palabras tan comunes que una regla basada solo en ellas rompería otros dictados
+COMUNES = set("""a al algo ante con de del el en es esa ese eso esta este esto ha hay la las le les lo los me
+mi mis muy ni no o os para pero por que qué se si sí sin su sus te tu tus un una uno unos unas y ya yo""".split())
+_PALABRA = re.compile(r"\w+(?:[-'.]\w+)*")
+_candado_historial = threading.Lock()  # el hilo del final agrega líneas; corregir reescribe el archivo
+
+
+def _sin_acentos(t):
+    return unicodedata.normalize("NFD", t).encode("ascii", "ignore").decode().lower()
+
+
+def reglas_de_correccion(antes, despues):
+    """Pares (mal, bien) de lo que cambió al corregir un dictado. Solo cambios cortos (hasta 5 palabras)
+    que no sean de puros acentos, mayúsculas al inicio ni palabras comunes: eso es redactar, no un
+    error de Whisper que vaya a repetirse."""
+    a, b = _PALABRA.findall(antes), _PALABRA.findall(despues)
+    reglas = []
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(a=a, b=b, autojunk=False).get_opcodes():
+        if tag != "replace" or i2 - i1 > 5 or j2 - j1 > 5:
+            continue
+        mal, bien = " ".join(a[i1:i2]), " ".join(b[j1:j2])
+        if mal.lower() == bien.lower():
+            if not any(c.isupper() for c in bien[1:]):  # "github" -> "GitHub" sí; "la" -> "La" no
+                continue
+        elif _sin_acentos(mal) == _sin_acentos(bien):
+            continue
+        if len(mal) < 4 or all(p.lower() in COMUNES for p in a[i1:i2]):
+            continue
+        if (mal, bien) not in reglas:
+            reglas.append((mal, bien))
+    return reglas
+
+
+def guardar_reglas(reglas, ruta=None):
+    """Agrega las reglas al final de "## Reemplazos" del vocabulario global. Si ya hay una regla para
+    lo mismo, se queda la que estaba. Devuelve las que agregó."""
+    ruta = ruta or VOCAB_GLOBAL
+    _, existentes = leer_vocab(ruta)
+    ya = {m.lower() for m, _ in existentes}
+    nuevas = [(m, b) for m, b in reglas if m.lower() not in ya]
+    if not nuevas:
+        return []
+    lineas = ruta.read_text(encoding="utf-8").splitlines() if ruta.is_file() else []
+    i = next((k for k, l in enumerate(lineas) if l.strip().lower() == "## reemplazos"), None)
+    if i is None:
+        lineas += ["", "## Reemplazos"]
+        i = len(lineas) - 1
+    fin = next((k for k in range(i + 1, len(lineas)) if lineas[k].startswith("## ")), len(lineas))
+    while fin > i + 1 and not lineas[fin - 1].strip():
+        fin -= 1
+    lineas[fin:fin] = [f"{m} -> {b}" for m, b in nuevas]
+    ruta.write_text("\n".join(lineas) + "\n", encoding="utf-8")
+    return nuevas
 
 
 # ---------- Workspace activo ----------
@@ -272,6 +340,33 @@ def leer_historial():
     return entradas[::-1][:MAX_HISTORIAL_UI]
 
 
+def texto_de(entrada):
+    """Lo que se muestra y se copia: la corrección si la hay."""
+    return entrada.get("corregido") or entrada["final"]
+
+
+def guardar_correccion(entrada, texto):
+    """Pone "corregido" en la línea del historial de esa entrada; crudo y final se quedan como
+    estaban, para medir después cuánto se equivoca Whisper. Devuelve False si no la encontró."""
+    with _candado_historial:
+        lineas = HISTORIAL.read_text(encoding="utf-8").splitlines()
+        for k in range(len(lineas) - 1, -1, -1):
+            try:
+                e = json.loads(lineas[k])
+            except ValueError:
+                continue
+            if e.get("fecha") == entrada.get("fecha") and e.get("final") == entrada.get("final"):
+                e["corregido"] = texto
+                lineas[k] = json.dumps(e, ensure_ascii=False)
+                break
+        else:
+            return False
+        temporal = HISTORIAL.with_name(HISTORIAL.name + ".tmp")
+        temporal.write_text("\n".join(lineas) + "\n", encoding="utf-8")
+        temporal.replace(HISTORIAL)
+        return True
+
+
 def fecha_corta(iso):
     try:
         dt = datetime.fromisoformat(iso)
@@ -344,7 +439,7 @@ class Dictado:
         final = aplicar_reemplazos(crudo, reemplazos)
         segundos = time.perf_counter() - t0
         if final:
-            with HISTORIAL.open("a", encoding="utf-8") as f:
+            with _candado_historial, HISTORIAL.open("a", encoding="utf-8") as f:
                 f.write(json.dumps({
                     "fecha": datetime.now().isoformat(timespec="seconds"),
                     "workspace": ws.name if ws else None,
@@ -507,6 +602,7 @@ class App:
         self.i_aura = -1
         self.aviso, self.aviso_hasta = "", 0.0
         self.entradas = []
+        self.editor = None  # ventana de corregir un dictado
         self._construir()
         threading.Thread(target=self._cargar_modelo, daemon=True).start()
         threading.Thread(target=self._vigilar_destino, daemon=True).start()
@@ -729,7 +825,7 @@ class App:
         h.config(state="normal")
         h.delete("1.0", "end")
         for tag in h.tag_names():
-            if re.fullmatch(r"[ec]\d+", tag):
+            if re.fullmatch(r"[eck]\d+", tag):
                 h.tag_delete(tag)
         if not self.entradas:
             h.insert("end", "Aún no hay transcripciones guardadas.", ("vacio",))
@@ -738,11 +834,15 @@ class App:
             h.insert("end", "▾  " if abierto else "▸  ", ("meta", "flecha", tag))
             h.insert("end", f"{fecha_corta(e.get('fecha'))} · {e.get('workspace') or 'sin workspace'}\n",
                      ("meta", tag))
-            texto = e["final"]
+            texto = texto_de(e)
             if abierto:
                 h.insert("end", texto + "\n", ("txt", tag))
-                h.insert("end", "Copiar\n", ("copiar", f"c{i}"))
+                h.insert("end", "Copiar", ("copiar", f"c{i}"))
+                h.insert("end", "      ", ("copiar",))
+                h.insert("end", "Corregir", ("copiar", f"k{i}"))
+                h.insert("end", "\n", ("copiar",))
                 h.tag_bind(f"c{i}", "<Button-1>", lambda ev, i=i: self._copiar(i))
+                h.tag_bind(f"k{i}", "<Button-1>", lambda ev, i=i: self._corregir(i))
             else:
                 corto = texto if len(texto) <= 48 else texto[:48].rstrip() + "…"
                 h.insert("end", corto + "\n", ("txt", tag))
@@ -783,8 +883,72 @@ class App:
     def _copiar(self, i):
         import pyperclip
 
-        pyperclip.copy(self.entradas[i]["final"])
+        pyperclip.copy(texto_de(self.entradas[i]))
         self._avisar("Copiado al portapapeles")
+
+    def _corregir(self, i):
+        """Ventana para corregir un dictado. La principal no toma el foco (WS_EX_NOACTIVATE) y aquí hay
+        que escribir: por eso es una ventana aparte."""
+        tk, px = self.tk, self.px
+        self._cerrar_editor()
+        entrada = self.entradas[i]
+        antes = texto_de(entrada)
+        w = self.editor = tk.Toplevel(self.root, bg=FONDO)
+        w.title(f"Corregir · {NOMBRE}")
+        w.attributes("-topmost", True)
+        tk.Label(w, text="Corrige el texto. Las palabras que cambies se agregan a los reemplazos del vocabulario.",
+                 font=("Segoe UI", 9), fg=TENUE, bg=FONDO, anchor="w", justify="left",
+                 wraplength=px(440)).pack(fill="x", padx=px(14), pady=(px(12), px(6)))
+        caja = tk.Text(w, wrap="word", width=58, height=9, bg=PANEL, fg=TEXTO, insertbackground=TEXTO,
+                       selectbackground=ACENTO, bd=0, highlightthickness=1, highlightbackground=BORDE,
+                       highlightcolor=ACENTO, padx=px(10), pady=px(8), font=("Segoe UI", 10), undo=True)
+        caja.insert("1.0", antes)
+        caja.pack(fill="both", expand=True, padx=px(14))
+        fila = tk.Frame(w, bg=FONDO)
+        fila.pack(fill="x", padx=px(14), pady=px(10))
+
+        def guardar(_=None):
+            nuevo = " ".join(caja.get("1.0", "end").split())
+            self._cerrar_editor()
+            if nuevo and nuevo != antes:
+                self._guardar_correccion(entrada, antes, nuevo)
+            return "break"
+
+        guardar_btn = tk.Label(fila, text="Guardar", font=("Segoe UI Semibold", 9), fg=ACENTO, bg=FONDO,
+                               cursor="hand2")
+        guardar_btn.bind("<Button-1>", guardar)
+        guardar_btn.pack(side="right")
+        self._enlace(fila, "Cancelar", self._cerrar_editor).pack(side="right", padx=px(14))
+        tk.Label(fila, text="Ctrl+Enter guarda · Esc cancela", font=("Segoe UI", 8), fg=TENUE,
+                 bg=FONDO).pack(side="left")
+        w.bind("<Control-Return>", guardar)
+        w.bind("<Escape>", lambda e: self._cerrar_editor())
+        w.protocol("WM_DELETE_WINDOW", self._cerrar_editor)
+        w.update_idletasks()  # encima de la ventana principal, sin salirse de la pantalla
+        x = min(self.root.winfo_x(), w.winfo_screenwidth() - w.winfo_reqwidth() - px(8))
+        y = max(0, self.root.winfo_y() - w.winfo_reqheight() - px(40))
+        w.geometry(f"+{max(0, x)}+{y}")
+        w.after(50, lambda: (w.lift(), w.focus_force(), caja.focus_set(), caja.mark_set("insert", "end")))
+
+    def _cerrar_editor(self):
+        if self.editor:
+            self.editor.destroy()
+            self.editor = None
+
+    def _guardar_correccion(self, entrada, antes, nuevo):
+        try:
+            nuevas = guardar_reglas(reglas_de_correccion(antes, nuevo))
+            guardado = guardar_correccion(entrada, nuevo)
+        except OSError as e:
+            self._avisar(f"No se guardó la corrección: {e}", 6)
+            return
+        self._cargar_historial()
+        if not guardado:
+            self._avisar("No encontré ese dictado en el historial", 5)
+        elif nuevas:
+            self._avisar("Aprendí: " + ", ".join(f"{m} → {b}" for m, b in nuevas), 6)
+        else:
+            self._avisar("Corrección guardada")
 
     # ----- selector de workspace -----
     def _pintar_chip(self):

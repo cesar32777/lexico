@@ -38,14 +38,14 @@ El último comando crea el acceso directo "Léxico" en el escritorio y el menú 
 - **Proyecto** (arriba): de qué proyecto se toma el vocabulario. En automático sigue al último VS Code que usaste.
 - **Alfiler**: deja la ventana siempre encima de las demás, o la suelta para que otras puedan taparla.
 - **Menú ≡**: abre los vocabularios y la carpeta de datos, y cambia el tema.
-- **Transcripciones**: el historial. Empieza plegado; clic para abrirlo y copiar cualquier dictado.
+- **Transcripciones**: el historial. Empieza plegado; clic para abrirlo y copiar o corregir cualquier dictado. Al corregir, las palabras que cambias se agregan como reemplazos a `vocabulario.md` y ya se aplican en el siguiente dictado.
 
 ## Vocabulario
 
 - Global: `vocabulario.md`, en la carpeta de la app.
 - Por proyecto: `<proyecto>/.claude/voz.md`.
 
-En los dos, las palabras van separadas por coma y las correcciones una por línea, como `lo que escribe mal -> lo correcto`.
+En los dos, las palabras van separadas por coma y las correcciones una por línea, como `lo que escribe mal -> lo correcto`. Las correcciones que haces en el historial se agregan solas al vocabulario global; si alguna sobra, bórrala de `vocabulario.md`.
 
 ## Carpetas de proyectos
 
