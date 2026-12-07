@@ -19,11 +19,11 @@ Internet solo hace falta dos veces, al instalar:
 
 ## Instalación
 
-Por ahora las rutas están fijas: el repo debe quedar en `%USERPROFILE%\.voz`.
+El repo puede quedar en cualquier carpeta: la app guarda sus datos (historial, vocabulario, configuración y log) junto a `voz.py`.
 
 ```
-git clone https://github.com/cesar32777/lexico "%USERPROFILE%\.voz"
-cd "%USERPROFILE%\.voz"
+git clone https://github.com/cesar32777/lexico C:\anticesar\lexico
+cd C:\anticesar\lexico
 uv sync
 .venv\Scripts\python voz.py --accesos
 ```

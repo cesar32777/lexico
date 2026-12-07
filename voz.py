@@ -3,14 +3,14 @@
 F9 (o el botón) empieza a grabar; F9 otra vez transcribe, guarda y pega donde
 esté el cursor. Mientras grabas se ve el texto en vivo. Mayús+F9 (o el botón de
 pausa) apaga el micrófono sin perder lo dictado. El vocabulario sale de
-~/.voz/vocabulario.md + <proyecto>/.claude/voz.md del proyecto abierto en VS Code.
+vocabulario.md (junto a voz.py) + <proyecto>/.claude/voz.md del proyecto abierto en VS Code.
 
 Todo corre en esta computadora: el audio y el texto no salen de ella. La única
 conexión que hace la app es bajar el modelo la primera vez, si aún no está en disco.
 
 Uso:
-  ~/.voz/iniciar.cmd                                           # ventana de dictado
-  uv run --project ~/.voz ~/.voz/voz.py --archivo audio.wav --workspace <ruta>
+  iniciar.cmd                                                  # ventana de dictado
+  uv run voz.py --archivo audio.wav --workspace <ruta>
 """
 import argparse
 import base64
@@ -34,7 +34,7 @@ from pathlib import Path
 
 # ---------- Configuración ----------
 NOMBRE = "Léxico"  # título de la ventana y de los accesos directos
-RAIZ = Path.home() / ".voz"
+RAIZ = Path(__file__).resolve().parent  # código y datos personales viven juntos
 VOCAB_GLOBAL = RAIZ / "vocabulario.md"  # personal, no se versiona
 VOCAB_EJEMPLO = RAIZ / "vocabulario.ejemplo.md"
 HISTORIAL = RAIZ / "historial.jsonl"
@@ -42,8 +42,10 @@ CARPETAS_PROYECTOS_INICIAL = ["~/Documents"]  # se cambia con "carpetas_proyecto
 VOCAB_WORKSPACE = Path(".claude") / "voz.md"
 TECLA = "f9"
 MODELO = "large-v3-turbo"
+COMPUTE_GPU = "int8_float16"  # mitad de VRAM que float16 (1.1 vs 2.1 GB), misma precisión medida
 MAX_PROMPT_CHARS = 600  # Whisper solo usa ~224 tokens de contexto
 SR = 16000
+VENTANA_PARCIAL = 12  # segundos que transcribe cada pasada de la vista previa en vivo
 MAX_HISTORIAL_UI = 100
 CONFIG = RAIZ / "config.json"
 ICONO_ARCHIVO = RAIZ / "voz.ico"
@@ -295,13 +297,16 @@ class Dictado:
             avisar("Descargando el modelo (1.6 GB, solo esta vez)…")
             ruta = download_model(MODELO)
         try:
-            self.modelo = WhisperModel(ruta, device="cuda", compute_type="float16")
+            self.modelo = WhisperModel(ruta, device="cuda", compute_type=COMPUTE_GPU)
             self.dispositivo = "GPU"
         except Exception as e:  # sin CUDA: CPU es más lento pero funciona
             print(f"[voz] CUDA no disponible ({e}); usando CPU")
             self.modelo = WhisperModel(ruta, device="cpu", compute_type="int8")
             self.dispositivo = "CPU"
         self.candado = threading.Lock()  # el parcial y el final no corren a la vez
+        # Con el final pendiente, el parcial cede el turno: el final solo espera, como mucho,
+        # a la pasada de vista previa que ya estaba corriendo.
+        self.final_pendiente = threading.Event()
 
     def _vocab(self, ws):
         t_glob, r_glob = leer_vocab(VOCAB_GLOBAL)
@@ -309,8 +314,10 @@ class Dictado:
         # lo del workspace primero: es lo más específico
         return armar_prompt(t_ws + t_glob), r_ws + r_glob
 
-    def _correr(self, audio, prompt, beam):
+    def _correr(self, audio, prompt, beam, cede=False):
         with self.candado:
+            if cede and self.final_pendiente.is_set():
+                return ""
             segmentos, _ = self.modelo.transcribe(
                 audio,
                 language="es",
@@ -324,12 +331,16 @@ class Dictado:
     def parcial(self, audio, ws: Path | None):
         """Vista previa rápida mientras se graba; no se guarda."""
         prompt, reemplazos = self._vocab(ws)
-        return aplicar_reemplazos(self._correr(audio, prompt, 1), reemplazos)
+        return aplicar_reemplazos(self._correr(audio, prompt, 1, cede=True), reemplazos)
 
     def transcribir(self, audio, ws: Path | None):
-        prompt, reemplazos = self._vocab(ws)
-        t0 = time.perf_counter()
-        crudo = self._correr(audio, prompt, 5)
+        self.final_pendiente.set()
+        try:
+            prompt, reemplazos = self._vocab(ws)
+            t0 = time.perf_counter()
+            crudo = self._correr(audio, prompt, 5)
+        finally:
+            self.final_pendiente.clear()
         final = aplicar_reemplazos(crudo, reemplazos)
         segundos = time.perf_counter() - t0
         if final:
@@ -987,8 +998,8 @@ class App:
                 continue
             visto = n
             prefijo = ""
-            if len(audio) > SR * 45:  # dictados largos: la vista previa solo sigue lo último
-                audio, prefijo = audio[-SR * 30:], "… "
+            if len(audio) > SR * VENTANA_PARCIAL:  # la vista previa solo sigue lo último
+                audio, prefijo = audio[-SR * VENTANA_PARCIAL:], "… "
             try:
                 texto = self.d.parcial(audio, self.ws_grabacion)
             except Exception as e:

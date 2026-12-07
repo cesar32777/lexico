@@ -2,7 +2,7 @@
 
 **Estado:** propuesta sin empezar. Falta discutirla y decidir antes de escribir código.
 **Fecha:** 2026-11-14
-**Repo:** https://github.com/cesar32777/lexico (GPL-3.0). Se instala en `~/.voz`.
+**Repo:** https://github.com/cesar32777/lexico (GPL-3.0). Hoy se corre desde el clone en `C:\anticesar\lexico`.
 
 ## Qué quiere el usuario
 
@@ -12,7 +12,7 @@ Usar Lexico como cualquier programa: descargar un instalador `.exe`, instalarlo 
 
 - **100 % local.** La app no se conecta a internet: carga el modelo del disco (`local_files_only`). Solo lo descarga si falta. Esto cambia la propuesta: el instalador tiene que traer el modelo dentro (+1.6 GB) o bajarlo al instalar; la app instalada no debe depender de la red.
 - **Alcance:** solo dictado para programar (VS Code y editores parecidos, vocabulario por workspace). No se amplía a otros contextos.
-- **Nombre visible:** "Léxico" (constante `NOMBRE` en `voz.py`): ventana y accesos directos. La carpeta `~/.voz`, `voz.py` y el mutex conservan su nombre.
+- **Nombre visible:** "Léxico" (constante `NOMBRE` en `voz.py`): ventana y accesos directos. `voz.py` y el mutex conservan su nombre.
 - **Sin actualizador** automático por ahora.
 - **Hecho en `voz.py`:** menú ≡ (vocabularios, carpeta, tema), transcripciones plegadas al abrir, botón de fijar o soltar la ventana (`fijada` en `config.json`). Abrir el acceso directo con la app ya abierta la trae al frente.
 
@@ -43,7 +43,7 @@ App de dictado por voz para Windows, en un solo archivo: `voz.py`.
 
 ## Propuesta para discutir
 
-1. **Separar los datos del programa.** Hoy todo cuelga de `RAIZ = ~/.voz`: `historial.jsonl`, `vocabulario.md`, `config.json`, `voz.log` y `voz.ico`. Un programa instalado en `Archivos de programa` no puede escribir en su propia carpeta, así que los datos irían a `%APPDATA%\Lexico`. Hay que migrar los datos que ya existen en `~/.voz`.
+1. **Separar los datos del programa.** Hoy todo cuelga de `RAIZ` (la carpeta de `voz.py`): `historial.jsonl`, `vocabulario.md`, `config.json`, `voz.log` y `voz.ico`. Un programa instalado en `Archivos de programa` no puede escribir en su propia carpeta, así que los datos irían a `%APPDATA%\Lexico`. Hay que migrar los datos que ya existen en la carpeta del clone.
 2. **Empaquetar** con PyInstaller en modo carpeta (`--onedir`; `--onefile` con 2 GB tardaría mucho en abrir). Hay que incluir las DLL de CUDA: `_cargar_dlls_cuda()` hoy las busca con `importlib.util.find_spec("nvidia")`, y eso cambia al empaquetar.
 3. **Instalador** con Inno Setup: instala en `Archivos de programa\Lexico`, crea los accesos directos (reemplaza `--accesos`) y aparece en "Agregar o quitar programas".
 4. **Publicar** el instalador en GitHub Releases con versión (v1.0). Opcional: automatizarlo con GitHub Actions.
@@ -54,7 +54,7 @@ App de dictado por voz para Windows, en un solo archivo: `voz.py`.
 - **GPU o CPU:** ¿un solo instalador con CUDA (~2 GB) o una versión ligera solo CPU (más lenta) para PCs sin NVIDIA?
 - **Vocabulario global:** ¿el `vocabulario.md` del repo es el valor inicial para cualquiera, o es personal del usuario y se queda fuera del instalador?
 - **Firma del ejecutable:** sin firma, Windows muestra "editor desconocido" al instalar. Firmar cuesta dinero; para uso personal no hace falta.
-- **Desarrollo y uso juntos:** cuando exista la versión instalada, ¿el usuario deja de correr la app desde `~/.voz`? Las dos usan la misma tecla F9 y un mutex (`voz_dictado_local`) que impide abrir dos a la vez.
+- **Desarrollo y uso juntos:** cuando exista la versión instalada, ¿el usuario deja de correr la app desde el clone? Las dos usan la misma tecla F9 y un mutex (`voz_dictado_local`) que impide abrir dos a la vez.
 
 ## Restricciones del entorno
 

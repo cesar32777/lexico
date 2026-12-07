@@ -1,12 +1,12 @@
 # Directivas de Operación del Proyecto — Léxico
 
-Léxico es una app de dictado por voz local para Windows (Whisper `large-v3-turbo` con faster-whisper), pensada para dictar en el chat del editor. El nombre visible es "Léxico"; la carpeta (`~/.voz`), el script (`voz.py`) y el mutex conservan el nombre "voz".
+Léxico es una app de dictado por voz local para Windows (Whisper `large-v3-turbo` con faster-whisper), pensada para dictar en el chat del editor. El nombre visible es "Léxico"; el script (`voz.py`) y el mutex conservan el nombre "voz".
 
 ## 0. Alcance de Escritura (Regla Dura)
 - **Todo el código vive en `voz.py`.** No partirlo en módulos ni agregar dependencias sin que César lo pida.
 - **100 % local:** la app no hace conexiones de red; la única permitida es bajar el modelo la primera vez. No agregar telemetría, actualizador ni llamadas a servicios.
 - **Alcance del producto:** solo dictado para programar (VS Code y editores parecidos, vocabulario por proyecto). No ampliarlo a otros usos.
-- **Las rutas están fijas en `~/.voz`** (`RAIZ` en `voz.py`): el repo no se mueve de carpeta.
+- **Rutas:** `RAIZ` en `voz.py` es la carpeta del propio script; los datos personales se guardan ahí, junto al código. Todo vive en `C:\anticesar\lexico` (disco C, SSD); el modelo queda en la caché de Hugging Face (`~/.cache/huggingface`, también en C).
 - **Datos personales:** `historial.jsonl`, `vocabulario.md`, `config.json` y `voz.log` no se versionan ni se copian fuera de esta máquina. Las pruebas no escriben en el historial real (redirigir `voz.HISTORIAL` a un archivo temporal).
 - **Hilos:** solo el hilo de Tk toca la ventana; los demás hilos mandan mensajes por `self.q`. La ventana no roba el foco (`WS_EX_NOACTIVATE`): el texto se pega en la ventana donde estaba el cursor.
 - **Colores:** salen de `TEMAS`; un color nuevo se agrega a los tres temas.
@@ -18,7 +18,7 @@ Léxico es una app de dictado por voz local para Windows (Whisper `large-v3-turb
 - Repo `cesar32777/lexico`, rama `main`, licencia GPL-3.0. La cuenta dueña es `cesar32777`.
 
 ## 2. Estructura del workspace
-El workspace es el repo `cesar32777/lexico` (privado, rama `main`), clonado en `~/.voz`. No hay carpeta `medios/` ni Drive: el repo no tiene binarios.
+El workspace es el repo `cesar32777/lexico` (privado, rama `main`), clonado en `C:\anticesar\lexico`. No hay carpeta `medios/` ni Drive: el repo no tiene binarios.
 - **En este repo:**
   - `AGENTS.md`: reglas del workspace.
   - `voz.py`: la app completa (transcripción, pegado, ventana).
