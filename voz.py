@@ -216,10 +216,27 @@ def _sin_acentos(t):
     return unicodedata.normalize("NFD", t).encode("ascii", "ignore").decode().lower()
 
 
+def _es_flexion(mal, bien):
+    """Palabras comunes cambiadas por otra forma de sí mismas ("Revisar" -> "Revisa", "unas dudas" ->
+    "una duda"): es redactar, y como regla cambiaría esas palabras en todos los dictados. Si la palabra
+    nueva lleva mayúsculas que la vieja no tenía ("vercell" -> "Vercel"), es un nombre y sí cuenta."""
+    pm, pb = mal.split(), bien.split()
+    if len(pm) != len(pb):
+        return False
+    for m, b in zip(pm, pb):
+        if any(c.isupper() for c in b[1:]) or (b[0].isupper() and not m[0].isupper()):
+            return False
+        m, b = _sin_acentos(m), _sin_acentos(b)
+        comun = len(next((m[:k] for k in range(min(len(m), len(b)), 0, -1) if m[:k] == b[:k]), ""))
+        if comun < min(3, len(m), len(b)) or len(m) - comun > 3 or len(b) - comun > 3:
+            return False
+    return True
+
+
 def reglas_de_correccion(antes, despues, terminos=()):
     """Pares (mal, bien) de lo que cambió al corregir un dictado. Solo cambios cortos (hasta 5 palabras)
-    que no sean de puros acentos, mayúsculas al inicio ni palabras comunes: eso es redactar, no un
-    error de Whisper que vaya a repetirse. Un cambio de solo mayúsculas cuenta si `bien` es un término
+    que no sean de puros acentos, mayúsculas al inicio, otra forma de la misma palabra ni palabras
+    comunes: eso es redactar, no un error de Whisper que vaya a repetirse. Un cambio de solo mayúsculas cuenta si `bien` es un término
     del vocabulario ("supabase" -> "Supabase")."""
     a, b = _PALABRA.findall(antes), _PALABRA.findall(despues)
     # se alinea sin mayúsculas: si no, una palabra vecina que solo cambia de mayúscula ("Sigue" -> "sigue")
@@ -238,6 +255,8 @@ def reglas_de_correccion(antes, despues, terminos=()):
             if bien not in terminos and not any(c.isupper() for c in bien[1:]):  # "github" -> "GitHub" sí; "la" -> "La" no
                 continue
         elif _sin_acentos(mal) == _sin_acentos(bien):
+            continue
+        elif bien not in terminos and _es_flexion(mal, bien):
             continue
         if len(mal) < 4 or all(p.lower() in COMUNES for p in a[i1:i2]):
             continue
