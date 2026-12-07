@@ -222,10 +222,17 @@ def reglas_de_correccion(antes, despues, terminos=()):
     error de Whisper que vaya a repetirse. Un cambio de solo mayúsculas cuenta si `bien` es un término
     del vocabulario ("supabase" -> "Supabase")."""
     a, b = _PALABRA.findall(antes), _PALABRA.findall(despues)
+    # se alinea sin mayúsculas: si no, una palabra vecina que solo cambia de mayúscula ("Sigue" -> "sigue")
+    # se pega a la regla y la vuelve inútil; los cambios de mayúsculas se ven palabra por palabra
+    cambios = []
+    sm = difflib.SequenceMatcher(a=[x.lower() for x in a], b=[x.lower() for x in b], autojunk=False)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            cambios += [(i, i + 1, j, j + 1) for i, j in zip(range(i1, i2), range(j1, j2)) if a[i] != b[j]]
+        elif tag == "replace" and i2 - i1 <= 5 and j2 - j1 <= 5:
+            cambios.append((i1, i2, j1, j2))
     reglas = []
-    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(a=a, b=b, autojunk=False).get_opcodes():
-        if tag != "replace" or i2 - i1 > 5 or j2 - j1 > 5:
-            continue
+    for i1, i2, j1, j2 in cambios:
         mal, bien = " ".join(a[i1:i2]), " ".join(b[j1:j2])
         if mal.lower() == bien.lower():
             if bien not in terminos and not any(c.isupper() for c in bien[1:]):  # "github" -> "GitHub" sí; "la" -> "La" no
