@@ -31,7 +31,7 @@ El workspace es el repo `cesar32777/lexico` (privado, rama `main`), clonado en `
 - **Fuera del repo (solo en esta máquina, ignorados):**
   - `vocabulario.md`: vocabulario global personal.
   - `config.json`: tema, carpetas de proyectos y ventana fijada.
-  - `historial.jsonl`: todas las transcripciones (`crudo`, `final`, `audio` y, si se corrigió, `corregido`).
+  - `historial.jsonl`: todas las transcripciones (`crudo`, `final`, `audio` y, si se corrigió, `corregido`; las frases de calibración llevan además `calibracion: true` y no se listan en la ventana).
   - `audios/`: el WAV de cada dictado (16 kHz, ~2 MB por minuto), nombrado por fecha.
   - `voz.log`: errores de la app cuando corre sin consola.
   - `voz.ico`: icono generado por `voz.py --accesos`.

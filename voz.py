@@ -5,6 +5,7 @@ esté el cursor. Mientras grabas se ve el texto en vivo. Mayús+F9 (o el botón 
 pausa) apaga el micrófono sin perder lo dictado. El vocabulario sale de
 vocabulario.md (junto a voz.py) + <proyecto>/.claude/voz.md del proyecto abierto en VS Code.
 Al corregir un dictado en el historial, lo que cambias se agrega solo a los reemplazos de vocabulario.md.
+Menú ≡ → Calibrar con frases: lees frases con tus palabras y aprende cómo las escribe mal Whisper.
 
 Todo corre en esta computadora: el audio y el texto no salen de ella. Cada dictado queda en
 historial.jsonl y su audio en audios/, para medir errores y adaptar el modelo a tu voz. La única
@@ -215,10 +216,11 @@ def _sin_acentos(t):
     return unicodedata.normalize("NFD", t).encode("ascii", "ignore").decode().lower()
 
 
-def reglas_de_correccion(antes, despues):
+def reglas_de_correccion(antes, despues, terminos=()):
     """Pares (mal, bien) de lo que cambió al corregir un dictado. Solo cambios cortos (hasta 5 palabras)
     que no sean de puros acentos, mayúsculas al inicio ni palabras comunes: eso es redactar, no un
-    error de Whisper que vaya a repetirse."""
+    error de Whisper que vaya a repetirse. Un cambio de solo mayúsculas cuenta si `bien` es un término
+    del vocabulario ("supabase" -> "Supabase")."""
     a, b = _PALABRA.findall(antes), _PALABRA.findall(despues)
     reglas = []
     for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(a=a, b=b, autojunk=False).get_opcodes():
@@ -226,7 +228,7 @@ def reglas_de_correccion(antes, despues):
             continue
         mal, bien = " ".join(a[i1:i2]), " ".join(b[j1:j2])
         if mal.lower() == bien.lower():
-            if not any(c.isupper() for c in bien[1:]):  # "github" -> "GitHub" sí; "la" -> "La" no
+            if bien not in terminos and not any(c.isupper() for c in bien[1:]):  # "github" -> "GitHub" sí; "la" -> "La" no
                 continue
         elif _sin_acentos(mal) == _sin_acentos(bien):
             continue
@@ -235,6 +237,31 @@ def reglas_de_correccion(antes, despues):
         if (mal, bien) not in reglas:
             reglas.append((mal, bien))
     return reglas
+
+
+# ---------- Calibración ----------
+# Frases para leer en voz alta: el texto se conoce, así que no hay que corregir nada. Dos por término.
+PLANTILLAS_CALIBRACION = [
+    "Revisa lo de {t} antes de seguir.",
+    "Ahora vamos a trabajar con {t}.",
+    "Tengo una duda sobre {t}, ¿me ayudas?",
+    "El problema está en {t}, no en lo demás.",
+    "Quiero que uses {t} en este proyecto.",
+    "Ya quedó lo de {t}, sigue con lo siguiente.",
+]
+
+
+def frases_calibracion(terminos):
+    """[(frase, término)]: una vuelta con todos los términos y luego otra con otra plantilla, para que
+    el mismo término no salga seguido y la segunda vuelta ya use las reglas aprendidas en la primera."""
+    vistos, unicos = set(), []
+    for t in terminos:
+        if t.lower() not in vistos:
+            vistos.add(t.lower())
+            unicos.append(t)
+    n = len(PLANTILLAS_CALIBRACION)
+    return [(PLANTILLAS_CALIBRACION[(k + vuelta * 3) % n].format(t=t), t)
+            for vuelta in range(2) for k, t in enumerate(unicos)]
 
 
 def guardar_reglas(reglas, ruta=None):
@@ -337,7 +364,7 @@ def leer_historial():
             e = json.loads(linea)
         except ValueError:
             continue
-        if e.get("final"):
+        if e.get("final") and not e.get("calibracion"):  # las frases de calibración no se listan
             entradas.append(e)
     return entradas[::-1][:MAX_HISTORIAL_UI]
 
@@ -430,7 +457,8 @@ class Dictado:
         prompt, reemplazos = self._vocab(ws)
         return aplicar_reemplazos(self._correr(audio, prompt, 1, cede=True), reemplazos)
 
-    def transcribir(self, audio, ws: Path | None):
+    def transcribir(self, audio, ws: Path | None, referencia=None):
+        """`referencia`: el texto que se leyó en la calibración; se guarda como la corrección."""
         self.final_pendiente.set()
         try:
             prompt, reemplazos = self._vocab(ws)
@@ -449,6 +477,7 @@ class Dictado:
                     "crudo": crudo,
                     "final": final,
                     "audio": guardar_audio(audio, fecha),
+                    **({"corregido": referencia, "calibracion": True} if referencia else {}),
                 }, ensure_ascii=False) + "\n")
         return final, crudo, prompt, segundos
 
@@ -631,6 +660,7 @@ class App:
         self.aviso, self.aviso_hasta = "", 0.0
         self.entradas = []
         self.editor = None  # ventana de corregir un dictado
+        self.calib = None  # calibración en curso: frases, posición, aciertos por término y reglas
         self._construir()
         threading.Thread(target=self._cargar_modelo, daemon=True).start()
         threading.Thread(target=self._vigilar_destino, daemon=True).start()
@@ -965,7 +995,8 @@ class App:
 
     def _guardar_correccion(self, entrada, antes, nuevo):
         try:
-            nuevas = guardar_reglas(reglas_de_correccion(antes, nuevo))
+            terminos = vocab_workspace(self.ws)[0] + leer_vocab(VOCAB_GLOBAL)[0]
+            nuevas = guardar_reglas(reglas_de_correccion(antes, nuevo, terminos))
             guardado = guardar_correccion(entrada, nuevo)
         except OSError as e:
             self._avisar(f"No se guardó la corrección: {e}", 6)
@@ -995,7 +1026,12 @@ class App:
 
     def _menu_opciones(self):
         """El menú de las tres barras: vocabularios, carpeta de datos y tema."""
-        opciones = [("Vocabulario", lambda: self._abrir_en_editor(VOCAB_GLOBAL), False),
+        if self.calib:
+            opciones = [("Saltar frase", self._saltar_frase, False),
+                        ("Terminar calibración", self._terminar_calibracion, False)]
+        else:
+            opciones = [("Calibrar con frases", self._calibrar, False)]
+        opciones += [("Vocabulario", lambda: self._abrir_en_editor(VOCAB_GLOBAL), False),
                     ("Vocabulario del proyecto", self._abrir_vocab_ws, False),
                     ("Carpeta", lambda: self._abrir(RAIZ), False),
                     "Tema"]
@@ -1173,6 +1209,8 @@ class App:
         self.gen += 1
         self.t_inicio, self.t_grabado = time.monotonic(), 0.0
         self._poner_estado("grabando")
+        if self.calib:
+            return  # la frase se queda a la vista; sin vista previa en vivo
         self._poner_vivo("Escuchando…", tenue=True)
         threading.Thread(target=self._bucle_parcial, args=(self.gen,), daemon=True).start()
 
@@ -1208,10 +1246,24 @@ class App:
             self._avisar("Muy corto, no se transcribió")
             return
         self._poner_estado("transcribiendo")
-        threading.Thread(target=self._final, args=(audio, self.ws_grabacion), daemon=True).start()
+        lectura = None
+        if self.calib:
+            frase, termino = self.calib["frases"][self.calib["i"]]
+            lectura = (frase, termino, self.calib["terminos"])
+        threading.Thread(target=self._final, args=(audio, self.ws_grabacion, lectura), daemon=True).start()
 
-    def _final(self, audio, ws):
+    def _final(self, audio, ws, lectura=None):
         try:
+            if lectura:  # calibración: no se pega; se compara con la frase y se aprende
+                frase, termino, terminos = lectura
+                texto = self.d.transcribir(audio, ws, referencia=frase)[0]
+                # solo lo que toca al término: lo demás de la frase es relleno ("Revísalo" -> "Revisa lo")
+                suyas = set(_PALABRA.findall(termino.lower()))
+                reglas = [(m, b) for m, b in reglas_de_correccion(texto, frase, terminos)
+                          if suyas & set(_PALABRA.findall(b.lower()))]
+                nuevas = guardar_reglas(reglas) if texto else []
+                self.q.put(("calibrado", texto, lectura, nuevas))
+                return
             texto, _, _, seg = self.d.transcribir(audio, ws)
             pego = False
             if texto:
@@ -1220,6 +1272,75 @@ class App:
             self.q.put(("final", texto, seg, pego))
         except Exception as e:
             self.q.put(("error", str(e)))
+
+    # ----- calibración -----
+    def _calibrar(self):
+        if self.estado != "listo":
+            self._avisar("Termina el dictado antes de calibrar")
+            return
+        terminos = vocab_workspace(self.ws)[0] + leer_vocab(VOCAB_GLOBAL)[0]
+        frases = frases_calibracion(terminos)
+        if not frases:
+            self._avisar("El vocabulario no tiene palabras todavía", 4)
+            return
+        self.calib = {"frases": frases, "i": 0, "terminos": terminos, "aciertos": {}, "reglas": []}
+        self._mostrar_frase()
+
+    def _mostrar_frase(self):
+        c = self.calib
+        v = self.vivo
+        v.config(state="normal")
+        v.delete("1.0", "end")
+        v.insert("end", f"Calibración · frase {c['i'] + 1} de {len(c['frases'])}\n", ("tenue",))
+        v.insert("end", c["frases"][c["i"]][0] + "\n")
+        v.insert("end", "F9, léela en voz alta y F9 otra vez. Menú ≡ para saltar o terminar.", ("tenue",))
+        v.config(state="disabled")
+
+    def _calibrado(self, texto, lectura, nuevas):
+        c = self.calib
+        if not c:
+            return
+        frase, termino, _ = lectura
+        if not texto:
+            self._avisar("No se escuchó nada: léela otra vez", 4)
+            self._mostrar_frase()
+            return
+        bien = re.search(r"(?<!\w)" + re.escape(termino) + r"(?!\w)", texto) is not None
+        c["aciertos"].setdefault(termino, []).append(bien)
+        c["reglas"] += nuevas
+        if nuevas:
+            self._avisar("Aprendí: " + ", ".join(f"{m} → {b}" for m, b in nuevas), 4)
+        else:
+            self._avisar(f"Bien: {termino}" if bien else f"No entendí «{termino}»", 3)
+        self._saltar_frase()
+
+    def _saltar_frase(self):
+        if not self.calib or self.estado != "listo":
+            return
+        self.calib["i"] += 1
+        if self.calib["i"] >= len(self.calib["frases"]):
+            self._terminar_calibracion()
+        else:
+            self._mostrar_frase()
+
+    def _terminar_calibracion(self):
+        if self.estado != "listo":  # si no, la frase en curso se pegaría como un dictado normal
+            self._avisar("Termina la frase antes de salir de la calibración")
+            return
+        c, self.calib = self.calib, None
+        if not c or not c["aciertos"]:
+            self._poner_vivo("Aquí aparece lo que vas diciendo.", tenue=True)
+            return
+        leidas = sum(len(v) for v in c["aciertos"].values())
+        bien = sum(sum(v) for v in c["aciertos"].values())
+        fallos = sorted(((t, v) for t, v in c["aciertos"].items() if not all(v)), key=lambda x: sum(x[1]))
+        texto = f"Calibración: {bien} de {leidas} frases con el término bien escrito."
+        if fallos:
+            texto += " Fallaron: " + ", ".join(f"{t} ({sum(v)}/{len(v)})" for t, v in fallos) + "."
+        if c["reglas"]:
+            n = len(c["reglas"])
+            texto += f" Aprendí {n} regla{'s' if n > 1 else ''}; está{'n' if n > 1 else ''} en vocabulario.md."
+        self._poner_vivo(texto)
 
     def _cargar_modelo(self):
         try:
@@ -1252,6 +1373,9 @@ class App:
             else:
                 self._poner_vivo("Aquí aparece lo que vas diciendo.", tenue=True)
                 self._avisar("No se escuchó nada")
+        elif m[0] == "calibrado":
+            self._poner_estado("listo")
+            self._calibrado(*m[1:])
         elif m[0] == "destino":
             self.lbl_destino.config(text=m[1], fg=m[2])
         elif m[0] == "error":
