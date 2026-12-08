@@ -41,7 +41,7 @@ El workspace es el repo `cesar32777/lexico` (privado, rama `main`), clonado en `
 ## 3. Correr y verificar
 - **Entorno:** `uv sync` crea `.venv/`. La app se abre con `iniciar.cmd` o con el acceso directo "Léxico" (`.venv\Scripts\python voz.py --accesos` los crea).
 - **Una sola instancia:** un mutex impide abrir dos. Un cambio en `voz.py` se ve hasta cerrar la app y volver a abrirla. Antes de cerrarla, avisar a César: es la app con la que dicta.
-- **Sin ventana:** `.venv\Scripts\python voz.py --archivo <audio> --workspace <ruta>` transcribe un archivo e imprime el prompt, el texto crudo y el final.
+- **Sin ventana:** `.venv\Scripts\python voz.py --archivo <audio> --workspace <ruta>` transcribe un archivo e imprime el prompt, el texto crudo y el final. Ojo: también escribe en el `historial.jsonl` y en `audios/` reales; para medir sin tocarlos, importar `voz` desde un script y redirigir `voz.HISTORIAL` y `voz.AUDIOS`.
 - **Pruebas de la ventana:** no hay pruebas automáticas. Se instancia `voz.App(tema)` desde un script (sin pasar por `main()`), con `voz.pegar` y los ganchos de `keyboard` sustituidos por funciones vacías: el `pegar` real manda Ctrl+V a la ventana activa y F9 queda enganchada en todo el sistema.
 - **Errores:** con `pythonw` no hay consola; se leen en `voz.log`.
 

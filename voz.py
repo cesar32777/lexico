@@ -11,6 +11,9 @@ Todo corre en esta computadora: el audio y el texto no salen de ella. Cada dicta
 historial.jsonl y su audio en audios/, para medir errores y adaptar el modelo a tu voz. La única
 conexión que hace la app es bajar el modelo la primera vez, si aún no está en disco.
 
+Si la GPU falla a media transcripción, el modelo se recarga y se reintenta una vez; si se cuelga,
+la app avisa y se reinicia sola. El audio ya quedó en audios/ antes de transcribir.
+
 Uso:
   iniciar.cmd                                                  # ventana de dictado
   uv run voz.py --archivo audio.wav --workspace <ruta>
@@ -436,27 +439,31 @@ def fecha_corta(iso):
 class Dictado:
     def __init__(self, avisar=print):
         _cargar_dlls_cuda()
-        from faster_whisper import WhisperModel
         from faster_whisper.utils import download_model
 
         # 100 % local: el modelo se lee del disco sin tocar la red. Solo si aún no está
         # (primera vez) se descarga; es la única conexión que hace la app.
         try:
-            ruta = download_model(MODELO, local_files_only=True)
+            self.ruta = download_model(MODELO, local_files_only=True)
         except Exception:
             avisar("Descargando el modelo (1.6 GB, solo esta vez)…")
-            ruta = download_model(MODELO)
-        try:
-            self.modelo = WhisperModel(ruta, device="cuda", compute_type=COMPUTE_GPU)
-            self.dispositivo = "GPU"
-        except Exception as e:  # sin CUDA: CPU es más lento pero funciona
-            print(f"[voz] CUDA no disponible ({e}); usando CPU")
-            self.modelo = WhisperModel(ruta, device="cpu", compute_type="int8")
-            self.dispositivo = "CPU"
+            self.ruta = download_model(MODELO)
+        self._cargar()
         self.candado = threading.Lock()  # el parcial y el final no corren a la vez
         # Con el final pendiente, el parcial cede el turno: el final solo espera, como mucho,
         # a la pasada de vista previa que ya estaba corriendo.
         self.final_pendiente = threading.Event()
+
+    def _cargar(self):
+        from faster_whisper import WhisperModel
+
+        try:
+            self.modelo = WhisperModel(self.ruta, device="cuda", compute_type=COMPUTE_GPU)
+            self.dispositivo = "GPU"
+        except Exception as e:  # sin CUDA: CPU es más lento pero funciona
+            print(f"[voz] CUDA no disponible ({e}); usando CPU")
+            self.modelo = WhisperModel(self.ruta, device="cpu", compute_type="int8")
+            self.dispositivo = "CPU"
 
     def _vocab(self, ws):
         t_glob, r_glob = leer_vocab(VOCAB_GLOBAL)
@@ -468,15 +475,26 @@ class Dictado:
         with self.candado:
             if cede and self.final_pendiente.is_set():
                 return ""
-            segmentos, _ = self.modelo.transcribe(
-                audio,
-                language="es",
-                initial_prompt=prompt,
-                beam_size=beam,
-                vad_filter=True,
-                condition_on_previous_text=False,
-            )
-            return " ".join(s.text.strip() for s in segmentos).strip()
+            try:
+                return self._whisper(audio, prompt, beam)
+            except Exception as e:
+                if cede:  # la vista previa no recarga: lo hace el final, que sí importa
+                    raise
+                # un reinicio del driver de la GPU deja el modelo inservible: se recarga y se reintenta una vez
+                print(f"[voz] falló la transcripción ({e}); recargo el modelo y reintento")
+                self._cargar()
+                return self._whisper(audio, prompt, beam)
+
+    def _whisper(self, audio, prompt, beam):
+        segmentos, _ = self.modelo.transcribe(
+            audio,
+            language="es",
+            initial_prompt=prompt,
+            beam_size=beam,
+            vad_filter=True,
+            condition_on_previous_text=False,
+        )
+        return " ".join(s.text.strip() for s in segmentos).strip()
 
     def parcial(self, audio, ws: Path | None):
         """Vista previa rápida mientras se graba; no se guarda."""
@@ -485,6 +503,9 @@ class Dictado:
 
     def transcribir(self, audio, ws: Path | None, referencia=None):
         """`referencia`: el texto que se leyó en la calibración; se guarda como la corrección."""
+        # el audio se guarda antes de transcribir: si la GPU se cuelga, el dictado no se pierde
+        fecha = datetime.now()
+        nombre = guardar_audio(audio, fecha)
         self.final_pendiente.set()
         try:
             prompt, reemplazos = self._vocab(ws)
@@ -494,15 +515,16 @@ class Dictado:
             self.final_pendiente.clear()
         final = aplicar_reemplazos(crudo, reemplazos)
         segundos = time.perf_counter() - t0
+        if not final and nombre:  # sin texto (solo silencio) no se guarda nada, como antes
+            (AUDIOS / nombre).unlink(missing_ok=True)
         if final:
-            fecha = datetime.now()
             with _candado_historial, HISTORIAL.open("a", encoding="utf-8") as f:
                 f.write(json.dumps({
                     "fecha": fecha.isoformat(timespec="seconds"),
                     "workspace": ws.name if ws else None,
                     "crudo": crudo,
                     "final": final,
-                    "audio": guardar_audio(audio, fecha),
+                    "audio": nombre,
                     **({"corregido": referencia, "calibracion": True} if referencia else {}),
                 }, ensure_ascii=False) + "\n")
         return final, crudo, prompt, segundos
@@ -1277,6 +1299,18 @@ class App:
             frase, termino = self.calib["frases"][self.calib["i"]]
             lectura = (frase, termino, self.calib["terminos"])
         threading.Thread(target=self._final, args=(audio, self.ws_grabacion, lectura), daemon=True).start()
+        # normal tarda ~1 s por cada 30 s de audio; si pasa del límite, la GPU se colgó
+        limite = 20 + 0.5 * len(audio) / SR
+        self.root.after(int(limite * 1000), self._vigilar_final, self.gen)
+
+    def _vigilar_final(self, gen):
+        """Un hilo colgado dentro de CUDA no se puede detener ni reintentar: solo queda reabrir la app."""
+        if self.estado != "transcribiendo" or self.gen != gen or self.d.dispositivo != "GPU":
+            return  # en CPU es lento de por sí: el límite está pensado para la GPU
+        print("[voz] la transcripción no terminó a tiempo; reinicio la app")
+        self._avisar("La GPU no responde: reinicio Léxico. El audio quedó en audios/", 4)
+        self.reiniciar = True
+        self.root.after(4000, self.cerrar)
 
     def _final(self, audio, ws, lectura=None):
         try:
@@ -1536,9 +1570,13 @@ def main():
         return
     app = App(tema)
     app.correr()
-    if app.reiniciar:  # cambio de tema: soltar el mutex antes de abrir la ventana nueva
+    if app.reiniciar:  # cambio de tema o GPU colgada: soltar el mutex antes de abrir la ventana nueva
         kernel32.CloseHandle(mutex)
         subprocess.Popen([sys.executable, str(Path(__file__).resolve())])
+    # salir sin esperar a los hilos: uno colgado en CUDA dejaría el proceso vivo, sin ventana y con
+    # el mutex tomado, y la app ya no abriría
+    sys.stdout.flush()
+    os._exit(0)
 
 
 if __name__ == "__main__":

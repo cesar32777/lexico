@@ -40,6 +40,7 @@ El último comando crea el acceso directo "Léxico" en el escritorio y el menú 
 - **Menú ≡**: abre los vocabularios y la carpeta de datos, y cambia el tema.
 - **Calibrar con frases** (Menú ≡): muestra dos frases por cada palabra del vocabulario (el del proyecto y el global). Lee cada una con F9 como un dictado; no se pega nada. Si Whisper escribe mal la palabra, la app aprende la regla de reemplazo, y al final te dice qué palabras fallaron. El audio y la frase quedan guardados para adaptar el modelo a tu voz más adelante; no aparecen en Transcripciones.
 - **Transcripciones**: el historial. Empieza plegado; clic para abrirlo y copiar o corregir cualquier dictado. Al corregir, las palabras que cambias se agregan como reemplazos a `vocabulario.md` y ya se aplican en el siguiente dictado. El audio de cada dictado se guarda en `audios/` (unos 2 MB por minuto), para medir los errores y más adelante adaptar el modelo a tu voz.
+- **Si la GPU falla**: el audio se guarda antes de transcribir, así que el dictado no se pierde. Si la transcripción da error, Léxico recarga el modelo (en CPU si la GPU no responde) y la reintenta una vez. Si se queda trabada (más de 20 s, más medio segundo por cada segundo de audio), avisa y se reinicia sola; el audio queda en `audios/` para dictarlo de nuevo.
 
 ## Vocabulario
 
